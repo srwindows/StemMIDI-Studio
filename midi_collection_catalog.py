@@ -3,7 +3,7 @@
 - Escribe ÚNICAMENTE bajo datos_entrenamiento/catalogo_canciones.
 - Nunca modifica la fuente coleccion MIDI elegida por el usuario.
 - No almacena letras karaoke, datos de SysEx ni mensajes completos.
-- Parecidos a patrones de percusión GM = similitud de batería, NO etiqueta de género.
+- Parecidos a estilos GM = similitud de batería, NO etiqueta de género.
 - Contenido ZIP se enumera sin extraer ni ejecutar ficheros.
 """
 from __future__ import annotations

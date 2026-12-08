@@ -31,7 +31,7 @@ TOPICS=OrderedDict([
     ("monitor",{
         "title":"Monitor y grabación",
         "module":"Monitor / Grabación",
-        "intro":"Supervisa la señal y captura audio mediante PipeWire/PulseAudio. Los medidores indican los niveles de entrada.",
+        "intro":"Supervisa y captura audio mediante el dispositivo del sistema (CoreAudio en macOS, WASAPI en Windows o PipeWire/PulseAudio en Linux). Los medidores indican los niveles de entrada.",
         "steps":[
             "Selecciona la fuente real de audio y pulsa Iniciar supervisión.",
             "Comprueba la señal en los medidores L/R antes de iniciar la grabación.",

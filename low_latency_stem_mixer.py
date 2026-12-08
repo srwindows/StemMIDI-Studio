@@ -87,6 +87,10 @@ class LowLatencyStemMixer(QObject):
         self._volumes={}
         self._master_volume=1.0
         self._playback_speed=1.0
+        # Bucle A-B nativo de FFmpeg (memoria limitada a 60 segundos).
+        # En intervalos largos, el transporte emplea reinicio al alcanzar B.
+        self._loop_interval=None
+        self._loop_seamless=False
         self._fade=np.linspace(1/BLOCK,1,BLOCK,dtype=np.float32)
     @property
     def duration_ms(self):return self._duration_ms
@@ -101,8 +105,36 @@ class LowLatencyStemMixer(QObject):
         # pero aún pendientes en la cola de salida CoreAudio.
         buffered=getattr(self._stream,"buffered_frames",0)
         played=max(0,self._frames_played-buffered)
-        return min(self._duration_ms,self._start_ms+
-                   round(played*1000*self._playback_speed/RATE))
+        elapsed=round(played*1000*self._playback_speed/RATE)
+        if self._loop_seamless and self._loop_interval is not None:
+            a,b=self._loop_interval
+            length=max(1,b-a)
+            return a+(max(0,self._start_ms-a)+elapsed)%length
+        return min(self._duration_ms,self._start_ms+elapsed)
+
+    @property
+    def seamless_loop(self):
+        return self._loop_seamless
+
+    def set_loop(self,enabled,start_ms=0,end_ms=0):
+        """A-B sin parar en cada vuelta; se reinicia SOLO al cambiar el bucle."""
+        a,b=max(0,int(start_ms)),max(0,int(end_ms))
+        interval=(a,b) if enabled and b-a>=250 else None
+        seamless=bool(interval is not None and b-a<=60000)
+        if interval==self._loop_interval and seamless==self._loop_seamless:
+            return False
+        old_pos=self.position() if self._running else a
+        entries=list(zip(self._names,self._files))
+        selection=set(self._selected)
+        paused=self._paused
+        self._loop_interval=interval
+        self._loop_seamless=seamless
+        if self._running and entries:
+            resume=max(a,min(old_pos,b-1)) if interval else old_pos
+            if self.start(entries,selection,start_ms=resume,
+                          duration_ms=self._duration_ms) and paused:
+                self.pause()
+        return True
 
     def _decode(self,proc,channels):
         size=BLOCK*channels*4
@@ -126,15 +158,17 @@ class LowLatencyStemMixer(QObject):
 
     def _callback(self,outdata,frames,timing,status):
         outdata.fill(0)
-        # CoreAudio/GM requiere 4 canales a 48 kHz; mezclar solo L/R.
+        # CoreAudio/FANTOM requiere 4 canales a 48 kHz; mezclar solo L/R.
         # El resto queda a cero, sin alterar los VU ni las ganancias.
         stereo=outdata[:,:2]
         if not self._running or self._paused:return
         try:chunk=self._queue.get_nowait()
         except queue.Empty:
             self.underruns+=1
+            self.master_peaks=(0.,0.);self.track_peaks={};self.last_mix_level=0.
             return
         if len(chunk)!=frames:
+            self.master_peaks=(0.,0.);self.track_peaks={};self.last_mix_level=0.
             return
         names=self._names
         selected=self._selected
@@ -161,12 +195,15 @@ class LowLatencyStemMixer(QObject):
             self._gain_state=target
         # Medición PRE-canal real, con la misma ganancia y mute que se
         # aplican al mezclador (ninguna barra inventada a partir del máster).
-        measured=np.max(np.abs(chunk),axis=0)*target[:,None]
+        if np.array_equal(previous,target):
+            measured=np.max(np.abs(chunk),axis=0)*target[:,None]
+        else:
+            measured=np.max(np.abs(chunk*fades[:,:,None]),axis=0)
         self.track_peaks={name:(float(measured[i,0]),float(measured[i,1]))
                           for i,name in enumerate(names)}
-        # Compensación energética + volumen MÁSTER (sin alterar los stems).
-        active=max(1.,float(np.count_nonzero(target)))
-        stereo[:]*=self._master_volume/np.sqrt(active)
+        # Suma a ganancia unitaria: añadir pistas no atenúa las ya activas.
+        # El limitador protege la salida ante sobrecarga real.
+        stereo[:]*=self._master_volume
         peak=float(np.max(np.abs(stereo)))
         if peak>.95:stereo[:]*=.95/peak
         self._frames_played+=frames
@@ -179,18 +216,37 @@ class LowLatencyStemMixer(QObject):
 
     def _make_command(self,start_ms):
         n=len(self._files)
-        cmd=["ffmpeg","-nostdin","-hide_banner","-loglevel","error"]
+        from compositor_session import native_audio_tool
+        cmd=[native_audio_tool("ffmpeg"),"-nostdin","-hide_banner","-loglevel","error"]
         for file in self._files:
-            if start_ms:cmd+=["-ss",f"{start_ms/1000:.3f}"]
+            source_ms=(self._loop_interval[0] if self._loop_seamless
+                       and self._loop_interval is not None else start_ms)
+            if source_ms:cmd+=["-ss",f"{source_ms/1000:.3f}"]
             cmd+=["-i",str(file)]
         remain=max(.1,(self._duration_ms-start_ms)/1000/self._playback_speed)
         filters=[]
         tempo=("" if abs(self._playback_speed-1.0)<.0001 else
                f"atempo={self._playback_speed:.4f},")
-        for i in range(n):
-            filters.append(f"[{i}:a:0]aresample={RATE},"
-                           "aformat=channel_layouts=stereo,"+tempo+
-                           f"apad,atrim=duration={remain:.4f}[s{i}]")
+        if self._loop_seamless and self._loop_interval is not None:
+            a,b=self._loop_interval
+            span=(b-a)/1000/self._playback_speed
+            size=max(1,round(span*RATE))
+            skip=(start_ms-a)/1000/self._playback_speed
+            for i in range(n):
+                filters.append(
+                    f"[{i}:a:0]aresample={RATE}:filter_size=64:"
+                    "phase_shift=10:exact_rational=1,"
+                    "aformat=sample_fmts=flt:channel_layouts=stereo,"+tempo+
+                    f"apad,atrim=duration={span:.7f},"
+                    f"aloop=loop=-1:size={size}:start=0,"
+                    f"atrim=start={skip:.7f},asetpts=PTS-STARTPTS[s{i}]")
+        else:
+            for i in range(n):
+                filters.append(
+                    f"[{i}:a:0]aresample={RATE}:filter_size=64:"
+                    "phase_shift=10:exact_rational=1,"
+                    "aformat=sample_fmts=flt:channel_layouts=stereo,"+tempo+
+                    f"apad,atrim=duration={remain:.4f}[s{i}]")
         filters.append("".join(f"[s{i}]" for i in range(n))+
                        f"amerge=inputs={n}[out]")
         return cmd+["-filter_complex",";".join(filters),
@@ -212,6 +268,13 @@ class LowLatencyStemMixer(QObject):
         except (ValueError,OSError,KeyError) as exc:
             self.error.emit("No se pudo abrir el audio: "+str(exc));return False
         start_ms=max(0,min(int(start_ms),max(0,self._duration_ms-500)))
+        if self._loop_seamless and self._loop_interval is not None:
+            a,b=self._loop_interval
+            # Si el archivo ha cambiado de duración, volver al modo normal.
+            if b>self._duration_ms:
+                self._loop_seamless=False
+            else:
+                start_ms=max(a,min(start_ms,b-1))
         self._start_ms=start_ms
         self._position_ms=start_ms
         self._frames_played=0

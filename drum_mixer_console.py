@@ -55,7 +55,7 @@ class AudioLevelMeter(QWidget):
         self.setMinimumWidth(25)
         self.setMaximumWidth(30)
         self.setMinimumHeight(85)
-        self.setToolTip("Nivel estimado del archivo en preescucha, no una lectura directa del hardware.")
+        self.setToolTip("Pico PCM real de preescucha después del volumen digital.")
 
     def set_db(self,value):
         value=max(-72.,min(6.,float(value)))
@@ -78,7 +78,7 @@ class AudioLevelMeter(QWidget):
         grad.setColorAt(.68,QColor("#6ce87b"))
         grad.setColorAt(.87,QColor("#f5ce61"))
         grad.setColorAt(1.,QColor("#f16f77"))
-        fraction=max(0.,min(1.,(self.db+60.)/66.))
+        fraction=max(0.,min(1.,(self.db+60.)/60.))
         filled=usable*fraction
         if filled>0:
             painter.fillRect(QRectF(left,top+usable-filled,barwidth,filled),grad)
@@ -223,7 +223,7 @@ class ConsoleStrip(QFrame):
 
     def update_audio_peak(self,playing,path,position_ms):
         # La onda del editor contiene envolventes normalizadas y NO es
-        # una medida de volumen. Usar exclusivamente RMS del PCM que el
+        # una medida de volumen. Usar exclusivamente pico del PCM que el
         # mismo PreviewPlayer manda a la salida de audio.
         if not playing or not self.path or path!=self.path:
             self.meter.set_db(-72.)
@@ -234,12 +234,11 @@ class ConsoleStrip(QFrame):
         if measured is None or index>=len(measured.levels):
             self.meter.set_db(-72.)
             return
-        rms=max(measured.levels[index][:2])
-        gain=player.volume.value()/100.
+        peak=max(measured.sample_at(position_ms)[2:])
         # El deslizador de ganancia de este editor aún se aplica en
         # mezcla/exportación, NO a la preescucha individual: el VU no
         # debe afirmar que el usuario oye un nivel que no sale por audio.
-        amplitude=rms*gain
+        amplitude=peak
         self.meter.set_db(20*math.log10(max(amplitude,1e-8)))
 
 class ChannelInspector(QFrame):

@@ -379,10 +379,15 @@ class ExpandedModule:
             row.addWidget(QLabel("Buscar"))
             self.search=QLineEdit(self.extra)
             self.search.setPlaceholderText("Filtrar archivos de esta tarea")
-            row.addWidget(self.search,1)
+            # El buscador deja de expandirse hasta el extremo derecho.
+            self.search.setFixedWidth(320)
+            self.search.setSizePolicy(QSizePolicy.Fixed,QSizePolicy.Fixed)
+            row.addWidget(self.search,0)
             self.result_type=QComboBox(self.extra)
             self.result_type.addItems(("Todos","Audio","MIDI"))
-            row.addWidget(self.result_type)
+            self.result_type.setFixedWidth(92)
+            row.addWidget(self.result_type,0)
+            row.addStretch(1)
             self.search.textChanged.connect(self.filter_results)
             self.result_type.currentIndexChanged.connect(self.filter_results)
             self.add_actions(("Guardar selección…",h.export_selected),
@@ -518,7 +523,7 @@ class ExpandedModule:
             self.add_actions(("Guardar pistas marcadas…",self.save_drum_pieces),
                              ("Mezclador / editor completo",self.open_drum_studio))
             self.drum_mix_status=QLabel(
-                "El transporte inferior incluye Play, Pausa, Stop, posición "
+                "El transporte inferior incluye Reproducir, Pausa, Detener, posición "
                 "y vúmetros de las seis pistas reales.",self.extra)
             self.drum_mix_status.setWordWrap(True)
             self.layout.addWidget(self.drum_mix_status)
@@ -528,7 +533,7 @@ class ExpandedModule:
             notice=QLabel(
                 "M general: silencia todo. S general: activa todo. "
                 "M y S de cada pista permiten cualquier combinación; "
-                "el Play inferior reproduce la mezcla de las S marcadas.",self.extra)
+                "el botón Reproducir inferior reproduce la mezcla de las S marcadas.",self.extra)
             notice.setObjectName("muted")
             notice.setWordWrap(True)
             self.layout.addWidget(notice)
@@ -1101,6 +1106,7 @@ class ExpandedModule:
             if obj is not None:
                 entries.append(("widget",obj))
             elif layout is not None:
+                layout.setParent(None)
                 entries.append(("layout",layout))
             else:
                 raise RuntimeError("Elemento desconocido en panel de Piano Roll")
@@ -1227,7 +1233,8 @@ class ExpandedModule:
             if item.widget() is not None:
                 entries.append(("widget",item.widget()))
             elif item.layout() is not None:
-                entries.append(("layout",item.layout()))
+                layout=item.layout();layout.setParent(None)
+                entries.append(("layout",layout))
         self.extra.setParent(self.card)
         inner.removeWidget(splitter)
         inner.insertWidget(0,self.extra)

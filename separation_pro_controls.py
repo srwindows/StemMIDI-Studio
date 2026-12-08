@@ -67,8 +67,10 @@ def setup_request_controls(sep,entry):
     sep.norm_setting=getattr(sep,"norm_setting",0.9)
     sep.amp_setting=getattr(sep,"amp_setting",0.0)
     sep.sample_setting=getattr(sep,"sample_setting",48000)
-    opts=QPushButton("Parámetros IA…",entry)
-    opts.setToolTip("Pico de normalización, amplificación mínima, frecuencia de salida y perfil de calidad.")
+    opts=QPushButton("CPU/GPU · IA…",entry)
+    opts.setToolTip(
+        "Elige Automático o Solo CPU (sin NVIDIA), además de "
+        "normalización, amplificación y frecuencia de salida.")
     opts.clicked.connect(lambda:parameters_dialog(sep))
     sep.stem_parameters_btn=opts
     second.insertWidget(second.count()-1,opts)
@@ -114,6 +116,17 @@ def parameters_dialog(sep):
     gain=QDoubleSpinBox();gain.setRange(0,1);gain.setDecimals(2);gain.setSingleStep(.05)
     gain.setValue(sep.amp_setting);gain.setToolTip("Amplitud mínima; 0,00 desactiva esta corrección.")
     rate=QComboBox();rate.addItems(("44100","48000"));rate.setCurrentText(str(sep.sample_setting))
+    processor=QComboBox(dialog)
+    processor.setObjectName("separatorProcessorSettings")
+    for index in range(sep.processing_device.count()):
+        processor.addItem(
+            sep.processing_device.itemText(index),
+            sep.processing_device.itemData(index))
+    chosen=processor.findData(sep.processing_device.currentData())
+    processor.setCurrentIndex(max(0,chosen))
+    processor.setToolTip(
+        "Solo CPU fuerza PyTorch y ONNX Runtime a trabajar en el "
+        "procesador local, sin exigir NVIDIA, CUDA o GPU dedicada.")
     def slider_field(spin):
         row=QWidget(dialog)
         lay=QHBoxLayout(row)
@@ -131,6 +144,7 @@ def parameters_dialog(sep):
     form.addRow("Normalizar pico (0,10–1,00)",slider_field(norm))
     form.addRow("Amplificación mínima (0,00–1,00)",slider_field(gain))
     form.addRow("Frecuencia de salida",rate)
+    form.addRow("Procesador IA",processor)
     v.addLayout(form)
     hint=QLabel("El ajuste de calidad del panel principal regula pasadas y solapamiento del modelo. "
        "No existe un control universal para aislar instrumentos sin artefactos.")
@@ -139,6 +153,8 @@ def parameters_dialog(sep):
     buttons.accepted.connect(dialog.accept);buttons.rejected.connect(dialog.reject);v.addWidget(buttons)
     if dialog.exec()==QDialog.Accepted:
         sep.norm_setting=norm.value();sep.amp_setting=gain.value();sep.sample_setting=int(rate.currentText())
+        ix=sep.processing_device.findData(processor.currentData())
+        if ix>=0:sep.processing_device.setCurrentIndex(ix)
         sep.save_preferences()
 
 def filter_requested_outputs(sep):
@@ -356,6 +372,12 @@ def checked_paths(main):
             if i<len(panel.storage.items) and Path(panel.storage.items[i]).is_file()]
 
 def remove_selected(main):
+    """Eliminar stems de ESTA tarea, temporales o ya guardados, sin destruirlos.
+
+    La eliminación sigue la transacción del proyecto: Guardar confirma y
+    envía a Papelera; Salir sin guardar restaura. Nunca tocar grabaciones,
+    archivos externos ni otros módulos.
+    """
     sep=main.workbench.separator
     panel=main.workbench.sep_results
     store=panel.storage
@@ -364,32 +386,63 @@ def remove_selected(main):
                     converter.process.state()!=QProcess.NotRunning):
         QMessageBox.information(panel,"Pistas en uso",
                                 "Finaliza primero la separación o la conversión MIDI.")
-        return
-    paths=checked_paths(main)
+        return False
+    paths=list(dict.fromkeys(Path(p).resolve() for p in checked_paths(main)))
     if not paths:
-        QMessageBox.information(panel,"Nada seleccionado","Marca las pistas que quieres eliminar.");return
-    if not store.folder:return
+        QMessageBox.information(panel,"Nada seleccionado",
+                                "Marca las pistas que quieres eliminar.")
+        return False
     from task_staging import inside
-    if any(not inside(p,store.folder) for p in paths):
-        QMessageBox.warning(panel,"Origen protegido","Solo se pueden eliminar archivos de la tarea temporal.");return
-    answer=QMessageBox.question(panel,"Eliminar stems temporales",
-        f"¿Eliminar {len(paths)} pistas marcadas?\nNo se borrarán originales ni exportaciones guardadas.",
-        QMessageBox.Yes|QMessageBox.No,QMessageBox.No)
-    if answer!=QMessageBox.Yes:return
-    panel.preview.stop();sep.result_preview.stop()
-    selected={Path(p).resolve() for p in paths}
-    for p in selected:p.unlink()
-    store.items=[p for p in store.items if Path(p).resolve() not in selected]
-    store.saved.difference_update({str(p) for p in selected})
-    store.manifest()
-    sep.refresh_outputs();panel.populate()
+    from project_layout import module_dir
+    root=Path(main.project_dir).resolve() if main.project_dir else None
+    saved_root=module_dir(root,"stems") if root else None
+    task_root=Path(store.folder).resolve() if store.folder else None
+    # Comprobar TODO el lote antes de mover un solo archivo.
+    if (not root or any(
+            not p.is_file() or p.is_symlink() or
+            not (task_root and inside(p,task_root)) and
+            not (saved_root and inside(p,saved_root))
+            for p in paths)):
+        QMessageBox.warning(panel,"Origen protegido",
+            "Solo se pueden eliminar stems de esta tarea temporal o "
+            "guardados en la carpeta Stems del proyecto actual. "
+            "Las grabaciones originales y archivos externos están protegidos.")
+        return False
+
     from project_flow import approved_map,approved_path,atomic_json
-    mapping=approved_map(main)
-    if mapping:
-        mapping={name:p for name,p in mapping.items() if Path(p).resolve() not in selected}
-        atomic_json(approved_path(main),{"task":str(store.folder.resolve()),"stems":mapping})
-    panel.status.setText(f"Eliminadas {len(selected)} pistas temporales. Originales intactos.")
-    main.workbench.converter.refresh_project_stems()
+    approved=approved_map(main)
+    # Este método confirma la selección y mueve los archivos a una cuarentena
+    # reversible; nunca ejecuta unlink sobre los stems definitivos.
+    from safe_file_delete import trash_files
+    if not trash_files(panel,paths):
+        return False
+
+    panel.preview.stop()
+    sep.result_preview.stop()
+    deleted=set(paths)
+    store.items=[p for p in store.items if Path(p).resolve() not in deleted]
+    store.saved={item for item in store.saved if Path(item).resolve() not in deleted}
+    store.saved_exports={
+        original:dest for original,dest in store.saved_exports.items()
+        if Path(original).resolve() not in deleted
+        and Path(dest).resolve() not in deleted}
+    store.manifest()
+
+    if approved and task_root:
+        remaining={name:p for name,p in approved.items()
+                   if Path(p).resolve() not in deleted}
+        atomic_json(approved_path(main),{
+            "task":str(task_root),"stems":remaining})
+    sep.refresh_outputs()
+    panel.populate()
+    panel.status.setText(
+        f"{len(deleted)} pista(s) retiradas de la sesión. "
+        "Guardar confirma; Salir sin guardar las recupera.")
+    converter.refresh_project_stems()
+    home=getattr(main,"studio_home",None)
+    if home is not None:
+        home.refresh(force=True)
+    return True
 
 def pitch_dialog(main):
     panel=main.workbench.sep_results

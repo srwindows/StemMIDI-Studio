@@ -248,3 +248,19 @@ class NeonSeekSlider(QSlider):
         p.setBrush(knob)
         p.drawEllipse(QRectF(x-11,mid-11,22,22))
         p.end()
+
+
+class SequencerMasterFader(NeonFader):
+    """Same mixer design, dedicated 0–100% travel and audio taper."""
+    def __init__(self,parent=None):
+        super().__init__(parent)
+        self.setRange(0,100)
+        self.setFixedSize(62,115)
+        self.setAccessibleName("Volumen máster MIDI")
+        self.setToolTip("Máster MIDI · 0% silencio, 100% nivel nominal · curva de audio gradual")
+    def _y_from_value(self,value):
+        top,bottom=self._travel()
+        return bottom-(bottom-top)*max(0.,min(100.,value))/100.
+    def _set_from_y(self,y):
+        top,bottom=self._travel()
+        self.setValue(round(max(0.,min(100.,100.*(bottom-y)/max(1.,bottom-top)))))

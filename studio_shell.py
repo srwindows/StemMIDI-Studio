@@ -1,7 +1,7 @@
 """Cabecera y tema visual de StemMIDI Studio: nueva identidad unificada."""
 from __future__ import annotations
 import file_dialogs
-import json, os, math
+import json, os, math, sys
 from pathlib import Path
 from PySide6.QtCore import Qt, QRectF, QTimer
 from PySide6.QtGui import QColor, QPainter, QPen, QBrush, QLinearGradient, QFont, QPainterPath, QRadialGradient
@@ -12,7 +12,7 @@ from PySide6.QtWidgets import (
 from studio_home import StudioHome,BrandLogo
 
 STYLE_STUDIO="""
-* {font-family:'Noto Sans', 'DejaVu Sans',sans-serif; font-size:13px; color:#e0f8ff;}
+* {font-family: __STEMMIDI_UI_FONT__; font-size:13px; color:#e0f8ff;}
 QMainWindow,QWidget#main, QWidget#studioHomePage,
 QDialog, QScrollArea, QScrollArea>QWidget>QWidget {
     background:#031330; color:#e0f8ff;}
@@ -224,7 +224,7 @@ QLabel#moduleWorkflowNote {
   border-radius:5px;
 }
 QWidget#moduleResultZone {background:transparent;}
-"""
+""".replace("__STEMMIDI_UI_FONT__", '"Helvetica Neue", sans-serif' if sys.platform=="darwin" else '"Noto Sans", "DejaVu Sans", sans-serif')
 
 class ToolbarButton(QPushButton):
     def __init__(self,icon,text,callback,parent=None):
@@ -347,9 +347,14 @@ class StudioHeader(QFrame):
         self.main=main
         self.setFixedHeight(146)
         row=QHBoxLayout(self)
-        row.setContentsMargins(7,1,12,1)
+        # En macOS reservar una franja superior para el semáforo de
+        # cerrar/minimizar/ampliar. No invadir logo ni accesos del estudio.
+        self.mac_traffic_lights=(sys.platform == 'darwin')
+        row.setContentsMargins(7,27 if self.mac_traffic_lights else 1,12,1)
         row.setSpacing(12)
         self.logo=BrandLogo()
+        if self.mac_traffic_lights:
+            self.logo.setFixedSize(171,112)
         row.addWidget(self.logo,0,Qt.AlignVCenter)
         self.text_panel=QWidget(self)
         self.text_panel.setMinimumWidth(0)
@@ -402,25 +407,45 @@ class StudioHeader(QFrame):
                 actions.addWidget(self.help_toggle)
         row.addLayout(actions)
         row.setAlignment(actions,Qt.AlignBottom)
-        # Mac: controles circulares propios en la esquina SUPERIOR IZQUIERDA.
-        # La ventana es frameless; Qt no dibuja los controles nativos por sí mismo.
         self.win_controls=[]
-        for color,tooltip,callback in (
-            ("#ff5f57","Cerrar StemMIDI Studio",self.main.close),
-            ("#febc2e","Minimizar",self.main.showMinimized),
-            ("#28c840","Ampliar / Restaurar",self.toggle_maximized)):
-            btn=QPushButton("",self)
-            btn.setObjectName("stemMacTrafficLight")
-            btn.setFixedSize(15,15)
-            btn.setToolTip(tooltip)
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.setStyleSheet("QPushButton#stemMacTrafficLight {"
-                f"background:{color};border:1px solid rgba(0,0,0,0.22);"
-                "border-radius:7px;padding:0;min-width:15px;min-height:15px;}"
-                "QPushButton#stemMacTrafficLight:hover {border:1px solid white;}")
-            btn.clicked.connect(callback)
-            btn.raise_()
-            self.win_controls.append(btn)
+        if self.mac_traffic_lights:
+            # Barra principal de macOS: rojo / amarillo / verde a la izquierda.
+            # Botones REALES, no pintados: mantienen las acciones de QMainWindow.
+            for role,color,border,tooltip,callback in (
+                    ("close","#ff5f57","#da4740","Cerrar StemMIDI Studio",
+                     self.main.close),
+                    ("minimize","#febc2e","#dea126","Minimizar",
+                     self.main.showMinimized),
+                    ("zoom","#28c840","#1aa62b","Ampliar / Restaurar",
+                     self.toggle_maximized)):
+                btn=QPushButton("",self)
+                btn.setObjectName("macTraffic_"+role)
+                btn.setFixedSize(16,16)
+                btn.setToolTip(tooltip)
+                btn.setCursor(Qt.PointingHandCursor)
+                btn.setStyleSheet(
+                    "QPushButton{background:"+color+";border:1px solid "+
+                    border+";border-radius:8px;"
+                    "min-width:16px;max-width:16px;"
+                    "min-height:16px;max-height:16px;padding:0;}"
+                    "QPushButton:hover{border:1px solid #f3f5fb;}"
+                    "QPushButton:pressed{background:"+border+";}")
+                btn.clicked.connect(callback)
+                btn.raise_()
+                self.win_controls.append(btn)
+        else:
+            # Linux/Windows conserva su propia cabecera actual.
+            for title,tooltip,callback,name in (
+                    ("−","Minimizar",self.main.showMinimized,"studioWindowControl"),
+                    ("□","Maximizar / Restaurar",self.toggle_maximized,"studioWindowControl"),
+                    ("×","Cerrar StemMIDI Studio",self.main.close,"studioCloseControl")):
+                btn=QPushButton(title,self)
+                btn.setObjectName(name)
+                btn.setFixedSize(29,24)
+                btn.setToolTip(tooltip)
+                btn.clicked.connect(callback)
+                btn.raise_()
+                self.win_controls.append(btn)
 
     def _save_menu(self):
         from PySide6.QtWidgets import QMenu
@@ -462,7 +487,11 @@ class StudioHeader(QFrame):
         if self.help_toggle.width()!=help_width:
             self.help_toggle.setFixedWidth(help_width)
         for i,btn in enumerate(self.win_controls):
-            btn.move(11+21*i,8)
+            if self.mac_traffic_lights:
+                btn.move(12+23*i,8)
+            else:
+                btn.move(self.width()-111+37*i,7)
+            btn.raise_()
 
     def paintEvent(self,event):
         if getattr(self,'drum_compact',False):
@@ -615,16 +644,137 @@ def project_payload(main):
       "notice":"Las grabaciones y MIDI originales no se incluyen en este archivo."
     }
 
+
+def save_unnamed_project(main,show_confirmation=True):
+    """First save of an unnamed session, retaining every pending result.
+
+    Choose name AND physical destination before changing anything. The
+    existing anonymous TaskStorage namespace is copied (not moved) to the
+    new project's fixed folders and remapped; switch_project() is forbidden
+    here because it discards working results and dirty Piano Roll notes.
+    """
+    import shutil
+    from uuid import uuid4
+    from PySide6.QtWidgets import QInputDialog
+    from project_flow import safe_project_root
+    from project_layout import install,normalize_location,project_folder_name
+    from project_session import rebase_json
+    from task_staging import TaskStorage
+    from project_flow import atomic_json
+
+    if main.recording or main.record_pending or main.workbench.separator.busy:
+        QMessageBox.warning(main,'Guardar proyecto sin nombre',
+                            'Finaliza la grabación o separación antes de guardar.')
+        return False
+    name,ok=QInputDialog.getText(
+        main,'Primer guardado · StemMIDI Studio','Nombre del proyecto:')
+    if not ok or not str(name).strip():
+        return False
+    name=str(name).strip()
+    default=str(getattr(main,'projects_base',None) or
+                __import__('project_flow').PROJECTS)
+    folder=file_dialogs.get_existing_directory(
+        main,'Elige la carpeta donde guardar el proyecto',default)
+    if not folder:
+        return False
+    original_dir=getattr(main,'project_dir',None)
+    original_name=getattr(main,'project_name',None)
+    original_path=getattr(main,'project_path',None)
+    original_base=getattr(main,'projects_base',None)
+    original_title=main.windowTitle()
+    original_display=main.folder_display.text()
+    original_prefix=main.file_prefix.text()
+    wb=main.workbench
+    old_editor_path=wb.piano.current_path
+    stores={
+        'separation_storage':wb.separation_storage,
+        'midi_storage':wb.midi_storage,
+        'drum_storage':wb.drum_storage,
+        'vocal_storage':wb.vocal_storage,
+    }
+    root=None
+    try:
+        base=safe_project_root(folder)
+        namepart=project_folder_name(name)
+        root=normalize_location(base,name,namepart)
+        if root.exists() and (not root.is_dir() or any(root.iterdir())):
+            raise FileExistsError('Destino ocupado: '+str(root))
+        # Preflight filesystem and task sources. No changes to source files.
+        for store in stores.values():
+            if store.root.is_symlink():
+                raise ValueError('La tarea temporal contiene un enlace')
+            for entry in store.root.rglob('*'):
+                if entry.is_symlink():
+                    raise ValueError('La tarea temporal tiene enlaces: '+str(entry))
+        install(root)
+        for field,store in stores.items():
+            oldroot=store.root.resolve()
+            newroot=root/'temporales'/store.kind
+            shutil.copytree(oldroot,newroot,dirs_exist_ok=True)
+            for manifest in newroot.rglob('ACTIVA.json'):
+                content=json.loads(manifest.read_text(encoding='utf8'))
+                atomic_json(manifest,rebase_json(content,oldroot,newroot))
+            setattr(wb,field,TaskStorage(store.kind,main.project_id,root))
+        wb.sep_results.storage=wb.separation_storage
+        wb.midi_results.storage=wb.midi_storage
+        wb.vocal_module.switch_storage(wb.vocal_storage)
+        wb.drum_module.switch_storage(wb.drum_storage)
+        # The source MIDI may still be open from the anonymous namespace.
+        # Point the editor at its copied bytes, without touching note edits.
+        editor=wb.piano
+        original_midi=getattr(editor,'current_path',None)
+        if original_midi:
+            source=Path(original_midi).resolve()
+            old=stores['midi_storage'].root.resolve()
+            if source==old or old in source.parents:
+                corresponding=root/'temporales'/'midi'/source.relative_to(old)
+                if corresponding.is_file():editor.current_path=corresponding
+        main.project_dir=root
+        main.project_name=name
+        main.project_path=root/(namepart+'.stemstudio.json')
+        main.projects_base=str(base)
+        main.folder_display.setText(str(root/'grabaciones'))
+        main.folder_display.setReadOnly(True)
+        main.file_prefix.setText(__import__('project_flow').slug_name(name))
+        main.setWindowTitle('StemMIDI Studio · '+name)
+        wb.bind_project(root)
+        wb.sep_results.populate()
+        wb.midi_results.populate()
+        success=save_project(main,show_confirmation=show_confirmation)
+        if not success:
+            raise RuntimeError('La confirmación del proyecto no se completó')
+        main.studio_home.refresh(force=True)
+        return True
+    except (OSError,ValueError,TypeError,RuntimeError) as exc:
+        # User's original anonymous task directory remains untouched. A
+        # failed destination remains on disk for manual recovery; never
+        # remove media or silently discard pending work.
+        main.project_dir=original_dir
+        main.project_name=original_name
+        main.project_path=original_path
+        main.projects_base=original_base
+        main.setWindowTitle(original_title)
+        main.folder_display.setText(original_display)
+        main.file_prefix.setText(original_prefix)
+        wb.piano.current_path=old_editor_path
+        for field,store in stores.items():
+            setattr(wb,field,store)
+        wb.sep_results.storage=wb.separation_storage
+        wb.midi_results.storage=wb.midi_storage
+        wb.vocal_module.switch_storage(wb.vocal_storage)
+        wb.drum_module.switch_storage(wb.drum_storage)
+        wb.bind_project(None)
+        QMessageBox.warning(main,'Guardado no completado',
+            str(exc)+'\nTu trabajo temporal original sigue disponible.')
+        return False
+
 def save_project(main,show_confirmation=True):
     """Sobrescribe el MISMO .stemstudio.json, sin duplicar carpetas ni trabajos."""
     from project_flow import project_directory,atomic_json
     from project_session import prepare_payload
     project=project_directory(main)
     if not project:
-        QMessageBox.information(main,"Guardar proyecto",
-            "Crea o abre un proyecto con nombre para guardar todos sus archivos. "
-            "También puedes usar «Guardar como…».")
-        return False
+        return save_unnamed_project(main,show_confirmation=show_confirmation)
     progress=None
     try:
         if main.recording or main.record_pending:
@@ -637,6 +787,8 @@ def save_project(main,show_confirmation=True):
                 or main.recording_lab.process is not None
                 or (audio_converter is not None and audio_converter.busy)):
             raise ValueError("Espera a que termine el procesamiento activo.")
+        seq=getattr(getattr(main,"composer_tab",None),"_midi_sequence_dialog",None)
+        if seq is not None:seq.persist_project_sequence()
         # Contar los bytes físicos ANTES de copiar para calcular el
         # porcentaje sobre trabajo REAL, no sobre un QTimer.
         from project_transaction import commit_staged,commit_edited_midi,begin,_staged
@@ -679,7 +831,22 @@ def save_project(main,show_confirmation=True):
         # El Piano Roll guarda sobre el MISMO MIDI del proyecto, con una
         # sola copia recuperable en backup/MIDI_anterior.
         if wb.piano.dirty and wb.piano.midi is not None:
-            commit_edited_midi(wb.piano,project)
+            edited_midi=Path(commit_edited_midi(wb.piano,project)).resolve()
+            # commit_staged() se ejecuta antes de guardar el Piano Roll. Si
+            # una fuente temporal MIDI se promocionó al mismo destino, esa
+            # fuente debe actualizarse con las notas recién confirmadas.
+            # De otro modo un SEGUNDO Guardar volvería a promocionar la
+            # copia antigua y sobrescribiría el MIDI editado.
+            from project_transaction import _atomic_copy,_equal
+            for staged_rel,destination_rel in promoted.items():
+                transient=Path(project)/staged_rel
+                destination=Path(project)/destination_rel
+                if (destination.resolve()!=edited_midi
+                        or not inside(transient,Path(project)/"temporales")
+                        or transient.is_symlink() or not transient.is_file()):
+                    continue
+                if not _equal(transient,edited_midi):
+                    _atomic_copy(edited_midi,transient)
         progress.stage("Ediciones del Piano Roll verificadas")
         path=Path(main.project_path) if main.project_path else (
             project/(__import__("project_flow").slug_name(main.project_name)+".stemstudio.json"))
@@ -709,6 +876,16 @@ def save_project(main,show_confirmation=True):
         atomic_json(path,payload)
         progress.stage("Manifiesto de proyecto escrito")
         main.project_path=path
+        # Documento de apertura .stemmidi. Solo refleja el último guardado
+        # y nunca incluye audio ni MIDI privado en el propio archivo.
+        from project_document import create_document
+        try:
+            main.project_document=create_document(path)
+        except (OSError,ValueError,TypeError,RuntimeError) as error:
+            main.project_document=None
+            # No invalidar un guardado correcto por fallar el icono o
+            # los metadatos de Finder: se conserva el JSON de recuperación.
+            main.log("Documento .stemmidi no creado: "+str(error))
         # Ahora sí: el usuario ha confirmado Guardar; materializar las
         # eliminaciones en la papelera. Sin Guardar quedan en cuarentena.
         from safe_file_delete import finalize_deletions
@@ -727,6 +904,11 @@ def save_project(main,show_confirmation=True):
             main._explicit_save=False
         progress.stage("Preferencias de módulos almacenadas")
         begin(main)
+        # Después de un Guardar REAL, lo confirmado es el nuevo
+        # punto de recuperación si más tarde se pulsa Salir sin guardar.
+        guard=getattr(main,"_preference_session_guard",None)
+        if guard is not None:
+            guard.confirm_saved()
         progress.stage("Sesión de trabajo confirmada")
         progress.complete("Proyecto guardado y verificado")
         progress.close()
@@ -753,7 +935,7 @@ def save_project_as(main,show_confirmation=True):
     from PySide6.QtWidgets import QInputDialog
     project=project_directory(main)
     if not project:
-        return __import__("project_flow").new_project_dialog(main)
+        return save_unnamed_project(main,show_confirmation=show_confirmation)
     name,ok=QInputDialog.getText(main,"Guardar proyecto como",
         "Nombre del nuevo proyecto:",text=str(main.project_name or "")+"_copia")
     if not ok or not name.strip():return False
@@ -764,14 +946,24 @@ def save_project_as(main,show_confirmation=True):
     try:
         # Guardar como copia bytes realmente transferidos a otro proyecto.
         from project_progress import ProjectProgress
-        source_files=[f for f in project.rglob("*") if f.is_file()]
+        source_files=[f for f in project.rglob("*") if f.is_file()
+            and f.relative_to(project).parts[0] not in (
+                ".stemmidi_savepoint",".stemmidi_savepoint.pending",
+                ".stemmidi_savepoint.previous")]
         progress=ProjectProgress(main,"Guardando copia del proyecto",steps=7,
                     media_sizes=[f.stat().st_size for f in source_files])
         progress.allow_cancel(True)
         target=clone_project(project,folder,name.strip(),progress=progress)
         from project_transaction import save_clone_snapshot
         progress.message("Consolidando las ediciones de la copia nueva…")
+        seq=getattr(getattr(main,"composer_tab",None),"_midi_sequence_dialog",None)
+        if seq is not None and seq.midi and not getattr(seq,"_seq_closed",False):
+            if seq._recording:seq.stop_record()
+            dest=Path(target).parent/"compositor"/"secuenciador"/"secuencia.mid"
+            dest.parent.mkdir(parents=True,exist_ok=True);seq.write_project_documents(dest)
         save_clone_snapshot(main,project,target,name.strip())
+        from project_document import create_document
+        create_document(target)
         progress.stage("Ediciones y resultados de la copia consolidados")
         progress.stage("Copia guardada y verificada")
         progress.complete("Proyecto duplicado correctamente")
@@ -879,31 +1071,118 @@ def _protect_unsaved_project(main):
         "Hay parámetros, MIDI o resultados provisionales que aún no has "
         "guardado.\n\n"
         "Sí: guardar los cambios en sus carpetas definitivas.\n"
-        "No: descartar lo nuevo de esta sesión, sin tocar lo ya guardado.\n"
+        "No: volver al último guardado manual o automático.\n"
         "Cancelar: continuar trabajando en este proyecto.",
         QMessageBox.Yes|QMessageBox.No|QMessageBox.Cancel,
         QMessageBox.Cancel)
     if decision==QMessageBox.Cancel:return False
     if decision==QMessageBox.Yes:
-        return save_project(main,show_confirmation=False)
+        if not save_project(main,show_confirmation=False):
+            return False
+        from project_checkpoint import cleanup
+        cleanup(main)
+        return True
     from project_transaction import discard
     try:
         discard(main)
-        # El editor de Piano Roll mantiene notas sin guardar en memoria.
-        # El usuario ya eligió expresamente descartarlas.
+        guard=getattr(main,"_preference_session_guard",None)
+        if guard is not None:guard.rollback()
+        # Las notas no guardadas del Piano Roll son solamente de esta sesión.
         w.piano.dirty=False
         return True
     except (OSError,ValueError) as exc:
         QMessageBox.warning(main,"No se pudo descartar",str(exc))
         return False
 
+def _locate_project_root(candidate,project_name,project_id):
+    """Recuperar el directorio físico también al abrir una revisión de backup.
+
+    Una copia de Recuperacion_Anterior.stemstudio.json NO es un proyecto
+    independiente: el inventario sigue en la carpeta raíz del proyecto.
+    Exigir su manifiesto principal y el mismo ID evita mezclar proyectos.
+    """
+    if not project_name:
+        return None  # Formato anterior: sesión sin directorio propio.
+    from project_layout import project_folder_name
+    from project_flow import slug_name
+    names={project_folder_name(project_name)+".stemstudio.json",
+           slug_name(project_name)+".stemstudio.json"}
+    root=(candidate.parent.parent if candidate.parent.name.casefold()=="backup"
+          else candidate.parent)
+    if candidate.parent==root and candidate.name in names:
+        return root
+    for name in names:
+        marker=root/name
+        if not marker.is_file():
+            continue
+        try:
+            saved=json.loads(marker.read_text(encoding="utf-8"))
+        except (OSError,ValueError,TypeError):
+            continue
+        if (saved.get("application")=="StemMIDI Studio" and
+            saved.get("project_name")==project_name and
+            saved.get("project_id")==project_id):
+            return root
+    raise ValueError(
+        "No se encuentra el manifiesto principal del proyecto junto a "
+        "sus archivos, o su identificador no coincide. "
+        "Abre el archivo *.stemstudio.json de la carpeta del proyecto. "
+        "No se abrirá una sesión vacía ni se modificarán archivos.")
+
+
+def _recover_project_references(data,project_dir):
+    """Reubicar en memoria rutas antiguas tras mover una carpeta de proyecto.
+
+    Nunca cambia el manifiesto en disco y únicamente enlaza ficheros reales
+    físicamente contenidos dentro del proyecto seleccionado.
+    """
+    if project_dir is None:
+        return
+    from project_layout import DIRECTORIES
+    from task_staging import inside
+    names=set(DIRECTORIES)
+    base=Path(project_dir).resolve()
+
+    def existing(value,directory=False):
+        if not isinstance(value,str) or not value.strip():
+            return value
+        source=Path(value).expanduser()
+        if (source.is_dir() if directory else source.is_file()):
+            return str(source)
+        parts=Path(value.replace("\\","/")).parts
+        for i,part in enumerate(parts):
+            if part not in names:
+                continue
+            target=base.joinpath(*parts[i:])
+            if (target.is_dir() if directory else target.is_file()) and inside(target,base):
+                return str(target)
+        return value
+
+    for key in ("source_recording","source_separation","source_midi",
+                "recording_lab_original","recording_lab_processed",
+                "drum_input","vocal_input","vocal_reference",
+                "midi_editor_file","selected_midi"):
+        if key in data:data[key]=existing(data[key])
+    if "midi_source_folder" in data:
+        data["midi_source_folder"]=existing(data["midi_source_folder"],directory=True)
+    for key in ("recordings","mixer_sources"):
+        values=data.get(key)
+        if isinstance(values,list):
+            data[key]=[existing(value) for value in values]
+
+
 def open_project(main,path=None):
     if path is None:
-        path,_=file_dialogs.get_open_file_name(main,"Abrir proyecto StemMIDI",str(Path.home()),
-                                    "Proyecto StemMIDI (*.stemstudio.json *.json)")
+        path,_=file_dialogs.get_open_file_name(
+            main,"Abrir proyecto StemMIDI",str(Path.home()),
+            "Proyecto StemMIDI (*.stemmidi *.stemstudio.json);;"
+            "Proyectos anteriores (*.stemstudio.json)")
     if not path:return False
     progress=None
     try:
+        if Path(path).suffix.lower()==".stemmidi":
+            from project_document import resolve_document
+            path=str(resolve_document(path))
         data=json.loads(Path(path).read_text(encoding="utf-8"))
         if data.get("application")!="StemMIDI Studio":
             raise ValueError("El archivo no es un proyecto de StemMIDI Studio.")
@@ -915,13 +1194,9 @@ def open_project(main,path=None):
         # un proyecto con carpeta propia solo se vincula a la carpeta que
         # contiene físicamente su .json: no se confía en una ruta del JSON.
         candidate=Path(path).expanduser().resolve()
-        from project_layout import project_folder_name
         project_name=str(data.get("project_name") or "")
-        allowed_names=(project_folder_name(project_name)+".stemstudio.json",
-                       __import__("project_flow").slug_name(project_name)+".stemstudio.json") \
-                      if project_name else ()
-        named=(bool(project_name) and candidate.name in allowed_names)
-        project_dir=candidate.parent if named else None
+        project_dir=_locate_project_root(candidate,project_name,project_id)
+        _recover_project_references(data,project_dir)
         # Porcentaje de 18 secciones reales de apertura/restauración.
         # Cada avance se registra DESPUÉS de completar la sección,
         # independientemente de los segundos transcurridos.
@@ -937,12 +1212,28 @@ def open_project(main,path=None):
             from safe_file_delete import rollback_deletions
             rollback_deletions(project_dir)
         progress.stage("Eliminaciones pendientes revisadas")
+        main._restoring_project=True
         if not main.workbench.switch_project(project_id,project_dir):
             return False
         progress.stage("Inventarios y tareas del proyecto vinculados")
         main.project_dir=project_dir
         main.project_name=str(data.get("project_name") or "") or None
-        main.project_path=candidate
+        # Si se abrió Recuperacion_Anterior dentro de backup, restaurar sus
+        # datos, pero guardar siempre en el manifiesto PRINCIPAL del proyecto.
+        if project_dir is not None and candidate.parent!=project_dir:
+            from project_layout import project_folder_name
+            from project_flow import slug_name
+            names=(project_folder_name(project_name)+".stemstudio.json",
+                   slug_name(project_name)+".stemstudio.json")
+            primary=next((project_dir/name for name in names
+                          if (project_dir/name).is_file()),None)
+            if primary is None:
+                raise ValueError("Falta el manifiesto principal del proyecto.")
+            main.project_path=primary
+        elif project_dir is not None:
+            main.project_path=candidate
+        else:
+            main.project_path=candidate
         main.folder_display.setText(str(project_dir/"grabaciones")
                                     if project_dir else
                                     main.config.get("folder",str(__import__(
@@ -951,6 +1242,12 @@ def open_project(main,path=None):
         main.workbench.bind_project(project_dir)
         # Al cambiar de proyecto no heredar el tablero del anterior.
         main.studio_home.home_workspace.reset_for_project()
+        # Los filtros de otro proyecto no pueden ocultar todos los resultados.
+        bridges=getattr(main,"advanced_tab_parity",{})
+        bridge=bridges.get(main.studio_home.result_card) if bridges else None
+        if bridge is not None:
+            bridge.expanded.search.clear()
+            bridge.expanded.result_type.setCurrentIndex(0)
         main.file_prefix.setText(__import__("project_flow").slug_name(
             main.project_name or "Grabacion"))
         progress.stage("Rutas y nombre del proyecto restaurados")
@@ -1156,10 +1453,11 @@ def open_project(main,path=None):
         QMessageBox.warning(main,"No se pudo abrir",str(exc))
         return False
     finally:
+        main._restoring_project=False
         if progress is not None:progress.close()
 
 def close_project(main):
-    """Cerrar la sesión sin destruir medios ni trabajos temporales antiguos."""
+    """Cerrar respetando la elección del usuario y el último guardado."""
     from uuid import uuid4
     if not _protect_unsaved_project(main):
         return
@@ -1181,7 +1479,23 @@ def close_project(main):
     main.workbench.converter.refresh_project_stems()
     main.tabs.setCurrentWidget(main.studio_home)
     main.studio_home.result_hint.setText(
-        "Proyecto cerrado. Nuevo espacio vacío; ningún archivo anterior se ha eliminado.")
+        "Proyecto cerrado. Se conserva únicamente el último guardado confirmado.")
+
+def persist_midi_ports(main,input_name,output_name):
+    """Persist global MIDI device choices even when a project is open."""
+    main.config["midi_input"]=input_name
+    main.config["midi_output"]=output_name
+    if getattr(main,"project_dir",None):
+        from main import PREFS
+        try:
+            data=json.loads(PREFS.read_text(encoding="utf-8"))
+            if not isinstance(data,dict):data={}
+        except (OSError,ValueError,TypeError):
+            data={}
+        data.update(midi_input=input_name,midi_output=output_name)
+        PREFS.write_text(json.dumps(data,ensure_ascii=False,indent=2),encoding="utf-8")
+    else:
+        main.save_config()
 
 def preferences(main,open_models=False,model_family=None):
     dlg=QDialog(main)
@@ -1207,6 +1521,44 @@ def preferences(main,open_models=False,model_family=None):
     from preview_player import AudioRoute
     AudioRoute.register_control(output)
     form.addRow("Salida de escucha",output)
+    import mido
+    midi_input=QComboBox(general)
+    midi_input.setObjectName("preferencesMidiInput")
+    midi_input.setMinimumWidth(300)
+    midi_input.setToolTip("Puerto CoreMIDI desde el que REC recibe las teclas. "+
+        "Elige el puerto principal del FANTOM, no DAW CTRL ni MIDI IN externo.")
+    midi_output=QComboBox(general)
+    midi_output.setObjectName("preferencesMidiOutput")
+    midi_output.setMinimumWidth(300)
+    midi_output.setToolTip("Puerto CoreMIDI al que enviar notas para utilizar los sonidos del teclado.")
+    def refresh_midi_ports():
+        for combo,get_names,key,none_text in (
+            (midi_input,mido.get_input_names,"midi_input","Sin entrada MIDI"),
+            (midi_output,mido.get_output_names,"midi_output","Sin salida MIDI")):
+            current=combo.currentData() if combo.count() else main.config.get(key)
+            try:names=list(get_names())
+            except (OSError,RuntimeError,ImportError):names=[]
+            combo.blockSignals(True)
+            combo.clear()
+            combo.addItem(none_text,"")
+            for name in names:combo.addItem(name,name)
+            if current is None and key=="midi_input":
+                current=next((n for n in names if "FANTOM" in n.upper()
+                    and "DAW CTRL" not in n.upper() and "MIDI IN" not in n.upper()),
+                    names[0] if names else "")
+            idx=combo.findData(current if current is not None else "")
+            if idx<0 and current:
+                combo.addItem(f"Desconectado: {current}",current)
+                idx=combo.count()-1
+            combo.setCurrentIndex(max(0,idx))
+            combo.blockSignals(False)
+    refresh_midi_ports()
+    form.addRow("Entrada MIDI",midi_input)
+    form.addRow("Salida MIDI",midi_output)
+    midi_refresh=QPushButton("Actualizar dispositivos MIDI",general)
+    midi_refresh.setObjectName("preferencesMidiRefresh")
+    midi_refresh.clicked.connect(refresh_midi_ports)
+    form.addRow("",midi_refresh)
     capture=QCheckBox("Mostrar micrófonos además de las fuentes del sistema")
     capture.setChecked(main.show_mics.isChecked())
     form.addRow("Captura",capture)
@@ -1216,6 +1568,10 @@ def preferences(main,open_models=False,model_family=None):
     from model_manager import ModelManager
     models=ModelManager(main,tabs)
     tabs.addTab(models,"Modelos de IA")
+    from autonomous_training_settings_ui import AutomaticTrainingTab
+    from autonomous_training_planner import save as save_learning_plan
+    learning_tab=AutomaticTrainingTab(tabs)
+    tabs.addTab(learning_tab,"Aprendizaje autónomo")
     if model_family and models.family.findText(model_family)>=0:
         models.family.setCurrentText(model_family)
     if open_models:tabs.setCurrentIndex(1)
@@ -1232,7 +1588,40 @@ def preferences(main,open_models=False,model_family=None):
         main.capture_rate.setCurrentIndex(rate_box.currentIndex())
         main.show_mics.setChecked(capture.isChecked())
         if output.currentData():AudioRoute.choose(output.currentData())
-        main.save_config()
+        chosen_input=midi_input.currentData() or ""
+        chosen_output=midi_output.currentData() or ""
+        try:
+            available_in=set(mido.get_input_names())
+            available_out=set(mido.get_output_names())
+        except (ImportError,OSError,RuntimeError) as exc:
+            QMessageBox.warning(dlg,"Dispositivos MIDI",str(exc))
+            return
+        if (chosen_input and chosen_input not in available_in or
+                chosen_output and chosen_output not in available_out):
+            QMessageBox.warning(dlg,"MIDI desconectado",
+                "Actualiza los dispositivos y elige uno conectado.")
+            return
+        tab=getattr(main,"piano_roll_pro_tab",None)
+        recorder=getattr(tab,"recorder",None)
+        if recorder is not None:
+            recorder.refresh_input(chosen_input)
+            if chosen_input and recorder._port is None:
+                QMessageBox.warning(dlg,"Entrada MIDI",
+                    "No se pudo abrir el puerto MIDI. Revisa la conexión del teclado.")
+                return
+        # Comprobar el plan ANTES de confirmar cualquier cambio de UI.
+        try:
+            next_training_plan=learning_tab.proposed()
+        except (ValueError,OSError) as error:
+            QMessageBox.warning(dlg,"Planificación no válida",str(error))
+            return
+        persist_midi_ports(main,chosen_input,chosen_output)
+        if tab is not None:tab.configure_midi_output(chosen_output)
+        try:
+            save_learning_plan(next_training_plan)
+        except (ValueError,OSError) as error:
+            QMessageBox.warning(dlg,"No se pudo guardar aprendizaje",str(error))
+            return
         dlg.accept()
     def safe_close():
         if models.proc is not None:
@@ -1264,15 +1653,8 @@ def help_dialog(main):
     return open_help(main)
 
 def about_dialog(main):
-    QMessageBox.about(main,"Acerca de StemMIDI Studio",
-        "<h2>StemMIDI Studio</h2>"
-        "<p><b>Libre para usar, estudiar y mejorar.</b><br>"
-        "Hecho para compartir, no para lucrarse con el código.</p>"
-        "<p>Estación de grabación, separación de instrumentos, conversión Audio→MIDI, "
-        "mezclador y Piano Roll.</p>"
-        "<p>Incluye bibliotecas de terceros sujetas a sus respectivas licencias. "
-        "La publicación y licencia definitiva del proyecto se documentarán "
-        "en su repositorio.</p>")
+    from studio_app_info import show_app_info
+    return show_app_info(main,"about")
 
 class ProjectResults(QWidget):
     """Únicamente los resultados asociados al proyecto activo."""
@@ -1321,24 +1703,45 @@ class ProjectResults(QWidget):
         from preview_player import PreviewPlayer
         self.preview=PreviewPlayer("PREVISUALIZACIÓN · RESULTADO SELECCIONADO",self)
         self.preview.set_compact(True)
-        layout.addWidget(self.preview)
+        # El PreviewPlayer sigue siendo el ÚNICO motor de reproducción.
+        # Su GUI interna queda oculta; el nuevo transporte reutiliza el
+        # mismo slider de seeking y los mismos RMS/peaks PCM por canal.
+        from results_transport_ui import ResultsTransportConsole
+        self.results_console=ResultsTransportConsole(self.preview,self)
+        self.preview.hide()
+        layout.addWidget(self.results_console)
         self.table.itemSelectionChanged.connect(self.preview_selection)
-        buttons=QHBoxLayout()
-        for title,callback in (
-            ("▶ Reproducir",self.play_selected),
-            ("■ Detener",self.preview.stop),
-            ("Información…",self.show_file_information),
+        from PySide6.QtWidgets import QGridLayout,QSizePolicy
+        action_box=QWidget(self)
+        action_box.setObjectName('resultsActionsCentered')
+        action_box.setMaximumWidth(760)
+        action_box.setSizePolicy(QSizePolicy.Preferred,QSizePolicy.Fixed)
+        buttons=QGridLayout(action_box)
+        buttons.setContentsMargins(2,1,2,1)
+        buttons.setHorizontalSpacing(7)
+        buttons.setVerticalSpacing(6)
+        actions=(
+            ("Información",self.show_file_information),
             ("Seleccionar todo",self.table.selectAll),
-            ("Quitar selección",self.table.clearSelection),
-            ("Guardar selección…",self.save_selected),
-            ("→ Compositor",self.send_to_composer),
-            ("Eliminar selección…",self.delete_selected),
-            ("Guardar todo…",lambda:self.main.studio_home._save_results(self._paths))):
-            b=QPushButton(title)
-            b.clicked.connect(callback)
-            buttons.addWidget(b)
-        buttons.addStretch()
-        layout.addLayout(buttons)
+            ("Limpiar selección",self.table.clearSelection),
+            ("Guardar selección",self.save_selected),
+            ("Al Compositor",self.send_to_composer),
+            ("Eliminar selección",self.delete_selected),
+            ("Guardar todo",lambda:self.main.studio_home._save_results(self._paths)))
+        self.result_actions={}
+        for index,(title,callback) in enumerate(actions):
+            button=QPushButton(title)
+            button.setObjectName("resultsAction"+str(index))
+            button.setMaximumWidth(168)
+            button.setMinimumWidth(112)
+            button.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Fixed)
+            button.clicked.connect(callback)
+            buttons.addWidget(button,index//4,index%4)
+            self.result_actions[title]=button
+        for col in range(4):
+            buttons.setColumnStretch(col,1)
+        self.results_actions_container=action_box
+        layout.addWidget(action_box,0,Qt.AlignHCenter)
         self.note=QLabel("Sin resultados en el proyecto actual.")
         self.note.setObjectName("muted")
         layout.addWidget(self.note)
@@ -1636,12 +2039,12 @@ def install(main):
     # a full synchronous recursive repolish (~6 sec on macOS). Apply it
     # before creating the windows in main.py, and never repeat the repolish.
     app=QApplication.instance()
-    if app.styleSheet()!=full_css:
+    if not __import__('os').environ.get('STEMMIDI_DIRECTOR_HEADLESS') and app.styleSheet()!=full_css:
         app.setStyleSheet(full_css)
     # No pintar un rectángulo oscuro encima de las esquinas transparentes.
     # La carcasa redondeada pinta el gradiente/borde usando el mismo esquema
     # que floatingGlass; el resto del CSS y módulos no se tocan.
-    main.setStyleSheet("QMainWindow#stemMainWindow {background:transparent; border:0;}")
+    # The identical main-window style is applied before any children are built.
     from studio_workspace_cards import install as install_cards
     install_cards(main)
     # Pestañas profesionales: se trasladan exactamente los mismos
@@ -1649,12 +2052,13 @@ def install(main):
     from studio_shared_tabs import install as install_shared_tabs
     install_shared_tabs(main)
     import ui_polish
-    ui_polish.install(main)
+    if not __import__('os').environ.get('STEMMIDI_DIRECTOR_HEADLESS'):ui_polish.install(main)
     # Ayuda emergente de todos los controles; las tareas nuevas y el
     # mezclador dinámico se cubren automáticamente al crearse.
     import ui_hover_help
-    ui_hover_help.install(main)
-    banner.help_toggle.bind(main._context_help)
+    if not __import__('os').environ.get('STEMMIDI_DIRECTOR_HEADLESS'):
+        ui_hover_help.install(main)
+        banner.help_toggle.bind(main._context_help)
     from help_center import install_shortcuts
     install_shortcuts(main)
     from home_tab_sync import HomeTabSynchronizer

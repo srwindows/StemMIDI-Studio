@@ -1,7 +1,7 @@
-"""Análisis privado de patrones GM de batería General MIDI.
+"""Análisis privado de patrones GM de batería GM.
 
 Solo extrae estadísticas agregadas de ataques y acentos. No copia,
-exporta ni incorpora los MIDI de General MIDI al ejecutable o al repositorio.
+exporta ni incorpora los MIDI de GM al ejecutable o al repositorio.
 No infiere acordes o melodías de eventos de batería (canal MIDI 10).
 """
 from __future__ import annotations
@@ -144,7 +144,7 @@ def _scan(directory):
 
 
 def available_styles():
-    """Profiles read-only, no external General MIDI data included in release."""
+    """Profiles read-only, no external GM data included in release."""
     return _scan(str(_source()))
 
 
@@ -160,13 +160,19 @@ def _rhythm_weights(item,bar_index=None):
     if not item:return None
     global_weights=item["weights"]
     local=item.get("bar_profiles")
-    if bar_index is None or not local:return global_weights
-    bar=local[int(bar_index)%len(local)]
-    # Combina identidad global del género (35 %) con compás original
-    # (65 %); no copia golpes concretos ni notas de batería.
-    return [max(.05,round(.35*global_weights[i]+
-                             .65*bar["weights"][i],5))
-            for i in range(PROFILE_SLOTS)]
+    if bar_index is not None and local:
+        bar=local[int(bar_index)%len(local)]
+        global_weights=[.35*global_weights[i]+.65*bar["weights"][i]
+                        for i in range(PROFILE_SLOTS)]
+    if item.get("learned_rhythm"):
+        from genre_rhythm_trained import weights
+        learned=weights(item["learned_rhythm"])
+        if learned is not None:
+            # Los ataques provienen de promedios de baterías con carpeta
+            # de género conocida; la estructura armónica sigue siendo propia.
+            return [max(.05,.30*global_weights[i]+.70*learned[i])
+                    for i in range(PROFILE_SLOTS)]
+    return global_weights
 
 
 def groove_strength(item,slot,total_slots,bar_index=None):
@@ -193,7 +199,24 @@ def groove_pulses(item,rng,bar_index,arpeggio=False):
     if item is None:return []
     if item.get("kind")=="built_in":
         from composition_style_library import builtin_pulses
-        return builtin_pulses(item,bar_index,arpeggio)
+        base=builtin_pulses(item,bar_index,arpeggio)
+        if item.get("learned_rhythm"):
+            from genre_rhythm_trained import weights
+            w=weights(item["learned_rhythm"],arpeggio=arpeggio)
+            if w:
+                # Muestreo ponderado sin copiar ninguna secuencia MIDI.
+                # Conserva acento inicial y número de ataques por compás.
+                slots=[0]
+                candidates=list(range(1,16))
+                target=max(1,min(16,len(base)))
+                while len(slots)<target and candidates:
+                    pick=rng.choices(candidates,
+                        weights=[max(.03,w[s]+(.25 if s in base else 0))
+                                 for s in candidates],k=1)[0]
+                    candidates.remove(pick)
+                    slots.append(pick)
+                return sorted(slots)
+        return base
     weights=_rhythm_weights(item,bar_index)
     active=list(range(1,16))
     density=item["density"]

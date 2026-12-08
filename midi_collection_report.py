@@ -100,11 +100,11 @@ def main():
     ]
     for name,n in arrangements.most_common():
         rows.append('- '+name+': '+str(n))
-    rows+=['','## Mayor semejanza ritmica con estilos de percusión GM','','']
+    rows+=['','## Mayor semejanza ritmica con estilos GM','','']
     for name,n in styles.most_common(30):rows.append('- '+name+': '+str(n))
     rows+=['','## Limitaciones',
         '- Tipo de arreglo NO significa genero musical verificado.',
-        '- Parecido de bateria a un patrón GM NO prueba el genero.',
+        '- Parecido de bateria a un patron GM NO prueba el genero.',
         '- Tempo y compases aproximados si hay cambios posteriores.',
         '- Los archivos zip y rar no han sido descomprimidos.',
         '- Las letras de karaoke no se han guardado.',

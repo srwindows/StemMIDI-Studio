@@ -1,6 +1,52 @@
 #!/usr/bin/env python3
 """Monitor de Grabación: aplicación gráfica de captura de audio para Debian."""
 from __future__ import annotations
+
+# El ejecutable macOS de PyInstaller reutiliza el mismo entrypoint para
+# el subproceso de audio. Despacharlo ANTES de importar Widgets/captura:
+# reduce memoria, arranque y dependencias del motor CoreAudio en tiempo real.
+import sys as _bootstrap_sys
+if (__name__ == "__main__" and
+        "--stemmidi-audio-worker" in _bootstrap_sys.argv):
+    import os as _bootstrap_os
+    from isolated_audio_runtime import run_audio_worker as _audio_worker
+    try:
+        _audio_code = _audio_worker()
+    except BaseException as _audio_error:
+        print("Motor de audio independiente: "+str(_audio_error),
+              file=_bootstrap_sys.stderr,flush=True)
+        _audio_code = 2
+    _bootstrap_sys.stdout.flush()
+    _bootstrap_sys.stderr.flush()
+    _bootstrap_os._exit(int(_audio_code))
+
+# Exportador de MIDI de la reproducción: proceso sin widgets, distinto
+# tanto de la interfaz como del motor de audio/FluidSynth y del director IA.
+if (__name__ == "__main__" and
+        "--stemmidi-midi-export-worker" in _bootstrap_sys.argv):
+    import os as _bootstrap_os
+    from midi_export_isolated_runtime import run_worker as _midi_export_worker
+    try:
+        _export_code=_midi_export_worker()
+    except BaseException as _export_error:
+        try:_bootstrap_os.write(2,("Exportador MIDI: "+str(_export_error)+"\n").encode())
+        except OSError:pass
+        _export_code=2
+    _bootstrap_os._exit(int(_export_code))
+
+# Los ejecutables nativos incluidos deben estar disponibles para todos
+# los módulos (captura, compositor, mixer, separación, Audio→MIDI).
+# El .app no puede depender de un FFmpeg instalado por el usuario.
+if getattr(_bootstrap_sys,"frozen",False):
+    import os as _bootstrap_os
+    from pathlib import Path as _bootstrap_Path
+    _native_tools = (_bootstrap_Path(_bootstrap_sys.executable).resolve()
+                     .parent.parent/"Resources"/"vendor"/"native"/"bin")
+    if _native_tools.is_dir():
+        _bootstrap_os.environ["PATH"] = (
+            str(_native_tools)+_bootstrap_os.pathsep+
+            _bootstrap_os.environ.get("PATH",""))
+
 import file_dialogs
 
 import json
@@ -12,7 +58,7 @@ from datetime import datetime
 from pathlib import Path
 from uuid import uuid4
 
-from PySide6.QtCore import Qt, QProcess, QTimer, QUrl
+from PySide6.QtCore import Qt, QProcess, QTimer, QUrl, QEvent
 from PySide6.QtGui import QDesktopServices, QFont
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout,
@@ -30,7 +76,7 @@ RECORDINGS = ROOT / "grabaciones"
 PREFS = ROOT / "configuracion.json"
 
 STYLE = """
-* {font-family: "Noto Sans", "DejaVu Sans", sans-serif; font-size: 12px;}
+* {font-family: __STEMMIDI_UI_FONT__; font-size: 12px;}
 QMainWindow, QWidget#main {background:#031434; color:#e0f8ff;}
 QLabel {color:#e0f8ff;}
 QLabel#title {font-size:24px; font-weight:750; color:#e0f8ff;}
@@ -85,7 +131,131 @@ QHeaderView::section {background:#052052; color:#e0f8ff; padding:4px;
 QProgressBar {background:#04193f; color:white; border:1px solid #27a3e8;
     height:9px; border-radius:4px; text-align:center;}
 QProgressBar::chunk {background:#0d59e0; border-radius:4px;}
-"""
+""".replace("__STEMMIDI_UI_FONT__", '"Helvetica Neue", sans-serif' if sys.platform=="darwin" else '"Noto Sans", "DejaVu Sans", sans-serif')
+
+
+class StemMIDIApplication(QApplication):
+    """Finder/macOS: abrir .stemmidi por doble clic, también en marcha.
+
+    QFileOpenEvent puede llegar ANTES de construir la ventana principal.
+    Se conserva la petición y se despacha únicamente con proyecto listo,
+    respetando la confirmación de cambios no guardados.
+    """
+    def __init__(self,argv):
+        self._window_filters={}
+        self._window_routes={}
+        self._incoming_projects=[]
+        self._main_window=None
+        self._dispatching_project=False
+        super().__init__(argv)
+        # All standard Qt widgets, context menus and dialogs use the OS language.
+        from PySide6.QtCore import QLocale, QTranslator, QLibraryInfo
+        from floating_window_policy import FloatingWindowPolicy
+        self._floating_policy = FloatingWindowPolicy(self)
+        self.removeEventFilter(self._floating_policy)
+        self._floating_policy_deferred=True
+        self.installEventFilter(self)
+        self._system_translators = []
+        for catalog in ("qtbase", "qt"):
+            translator = QTranslator(self)
+            if translator.load(QLocale.system(), catalog, "_", QLibraryInfo.path(QLibraryInfo.TranslationsPath)):
+                self.installTranslator(translator)
+                self._system_translators.append(translator)
+
+    _WINDOW_FILTER_EVENTS={
+        "FloatingWindowPolicy":(QEvent.Polish,QEvent.Show,QEvent.Resize),
+        "ComboPolisher":(QEvent.Show,),
+        "DropdownGuard":(QEvent.Show,QEvent.Resize,QEvent.MouseButtonPress,QEvent.MouseButtonRelease,QEvent.KeyPress),
+        "ContextHelp":(QEvent.Show,QEvent.ToolTip,QEvent.MouseMove,QEvent.HoverMove,QEvent.MouseButtonPress,QEvent.MouseButtonDblClick,QEvent.Wheel,QEvent.Leave,QEvent.WindowDeactivate,QEvent.KeyPress,QEvent.TouchBegin),
+        "_FocusObserver":(QEvent.WindowActivate,),
+    }
+    def _rebuild_window_routes(self):
+        routes={}
+        for observer,types in reversed(tuple(self._window_filters.items())):
+            for typ in types:routes.setdefault(typ,[]).append(observer)
+        self._window_routes={k:tuple(v) for k,v in routes.items()}
+    def installEventFilter(self,observer):
+        types=self._WINDOW_FILTER_EVENTS.get(type(observer).__name__)
+        if types is None:return super().installEventFilter(observer)
+        self._window_filters.pop(observer,None)
+        self._window_filters[observer]=types;self._rebuild_window_routes()
+    def removeEventFilter(self,observer):
+        if observer in self._window_filters:
+            del self._window_filters[observer];self._rebuild_window_routes()
+        else:super().removeEventFilter(observer)
+
+    def eventFilter(self,obj,event):
+        typ=event.type()
+        for observer in self._window_routes.get(typ,()):
+            if observer.eventFilter(obj,event):return True
+        # Do not touch a widget during construction/Polish: Qt may still be
+        # constructing its native children. Enter is sufficient for hover.
+        if typ==QEvent.Enter:
+            from PySide6.QtWidgets import QAbstractButton,QTabBar
+            try:
+                if isinstance(obj,(QAbstractButton,QTabBar)):
+                    if obj.cursor().shape() in (Qt.ArrowCursor,Qt.OpenHandCursor,Qt.ClosedHandCursor):
+                        obj.setCursor(Qt.PointingHandCursor)
+            except RuntimeError:
+                pass
+        return False
+
+    def event(self,event):
+        if event.type()==QEvent.FileOpen:
+            target=str(event.file() or "").strip()
+            if target and Path(target).suffix.lower() in (
+                    ".stemmidi",".json"):
+                self._queue_project(target)
+                return True
+        return super().event(event)
+
+    def _queue_project(self,target):
+        if target not in self._incoming_projects:
+            self._incoming_projects.append(target)
+        # Finder puede entregar QFileOpenEvent mientras se muestra el
+        # diálogo modal de bienvenida. Hay que cerrarlo SIN cerrar el programa
+        # y DESPUÉS despachar la petición real de abrir documento.
+        modal=getattr(self._main_window,"_project_welcome_dialog",None)
+        if modal is not None and modal.isVisible():
+            modal._cancelled_by_document=True
+            modal.reject()
+        QTimer.singleShot(0,self._try_open_project)
+
+    def bind_main_window(self,window):
+        self._main_window=window
+        self._floating_policy.bind(window)
+        if getattr(self,'_floating_policy_deferred',False):
+            self.installEventFilter(self._floating_policy)
+            self._floating_policy_deferred=False
+        import dialog_guard
+        dialog_guard.activate_observer(self)
+        for arg in sys.argv[1:]:
+            if Path(arg).suffix.lower()==".stemmidi" and Path(arg).is_file():
+                self._queue_project(arg)
+        QTimer.singleShot(200,self._try_open_project)
+
+    def _try_open_project(self):
+        if (self._main_window is None or self._dispatching_project or
+                not self._incoming_projects):
+            return
+        path=self._incoming_projects.pop(0)
+        self._dispatching_project=True
+        try:
+            from studio_shell import open_project
+            result=open_project(self._main_window,path=path)
+            if result:self._opened_document=True
+            if os.environ.get("STEMMIDI_PROJECT_OPEN_QA_LOG"):
+                with open(os.environ["STEMMIDI_PROJECT_OPEN_QA_LOG"],"a",
+                          encoding="utf8") as logfile:
+                    logfile.write(json.dumps({
+                        "requested":path,
+                        "result":bool(result),
+                        "project_name":self._main_window.project_name
+                    },ensure_ascii=False)+"\n")
+        finally:
+            self._dispatching_project=False
+        if self._incoming_projects:
+            QTimer.singleShot(100,self._try_open_project)
 
 
 def panel(title=None):
@@ -111,10 +281,14 @@ def lbl(text, muted=False):
 class MonitorWindow(QMainWindow):
     def __init__(self):
         super().__init__()
+        # Capturar ANTES de que los controles disparen guardados automáticos.
+        from preference_session_guard import PreferenceSessionGuard
+        self._preference_session_guard=PreferenceSessionGuard(ROOT)
         # Solo la ventana PRINCIPAL: retirar barra de título y bordes de KDE.
         # La cabecera azul ya contiene botones propios de minimizar/max/cerrar.
         self.setWindowFlag(Qt.FramelessWindowHint, True)
         self.setObjectName("stemMainWindow")
+        self.setStyleSheet("QMainWindow#stemMainWindow {background:transparent; border:0;}")
         self.setAttribute(Qt.WA_TranslucentBackground, True)
         self.setAutoFillBackground(False)
         # Todos los QMessageBox/QFileDialog/QInputDialog/QDialog del programa
@@ -479,7 +653,22 @@ class MonitorWindow(QMainWindow):
         install_guitar_studio(self)
         QTimer.singleShot(120,self.workbench.separator._splitter_ratio_keeper.update)
         if __import__("os").environ.get("QT_QPA_PLATFORM")!="offscreen" and not __import__("os").environ.get("STEMMIDI_NO_STARTUP_DIALOG"):
-            QTimer.singleShot(0,lambda:__import__("project_flow").startup(self))
+            # No cargar un proyecto antes de ofrecer, en primer arranque,
+            # las IA instalables, su tamaño y la opción de posponer.
+            from model_first_run import startup as startup_with_ai
+            def startup_without_document():
+                # El evento Finder FileOpen puede llegar antes de terminar
+                # de construir los editores: nunca mostrar el diálogo
+                # modal inicial si hay un documento solicitado pendiente.
+                app=QApplication.instance()
+                if (getattr(app,"_incoming_projects",None) or
+                        getattr(app,"_opened_document",False) or
+                        any(Path(a).suffix.lower()==".stemmidi"
+                            for a in sys.argv[1:])):
+                    return
+                startup_with_ai(
+                    self,lambda:__import__("project_flow").startup(self))
+            QTimer.singleShot(1000,startup_without_document)
         QTimer.singleShot(900,self.auto_start_system_monitor)
 
     @staticmethod
@@ -531,6 +720,8 @@ class MonitorWindow(QMainWindow):
             "projects_base":str(getattr(self,"projects_base",
                                        __import__("project_flow").PROJECTS)),
             "show_mics": self.show_mics.isChecked(),
+            "midi_input": self.config.get("midi_input"),
+            "midi_output": self.config.get("midi_output"),
             "source": self.sources.currentData(),
             "macos_system_audio_source_v1":bool(
                 self.config.get("macos_system_audio_source_v1",False)),
@@ -585,7 +776,7 @@ class MonitorWindow(QMainWindow):
         self.statusline.setText(message)
 
     def set_input_processing(self, gain_db=None, balance=None):
-        """Actualiza captura y medidores; no ajusta el volumen de PipeWire."""
+        """Actualiza captura y medidores; no ajusta el volumen del dispositivo del sistema."""
         if gain_db is not None:
             self.input_gain_db=max(-60,min(12,int(gain_db)))
         if balance is not None:
@@ -683,7 +874,8 @@ class MonitorWindow(QMainWindow):
         self.log("Supervisión automática del audio del sistema activada.")
 
     def start_monitor(self,request_permission=False):
-        if self.worker and self.worker.isRunning():
+        # No crear un segundo capturador mientras termina el anterior.
+        if self.worker is not None:
             return
         device = self.sources.currentData()
         if not device:
@@ -700,6 +892,9 @@ class MonitorWindow(QMainWindow):
         self.worker.capture_state.connect(self.on_capture_state)
         self.worker.recording_state.connect(self.on_recording_state)
         self.worker.recording_finished.connect(self.on_recording_finished)
+        self.worker.finished.connect(
+            lambda w=self.worker:self._monitor_finished(w),
+            Qt.QueuedConnection)
         self.worker.start()
         self.sources.setEnabled(False)
         self.refresh_button.setEnabled(False)
@@ -713,10 +908,21 @@ class MonitorWindow(QMainWindow):
         worker = self.worker
         if worker:
             worker.stop_capture()
-            if not worker.wait(4500):
-                self.log("El proceso de captura sigue cerrándose.")
+            if worker.isRunning():
+                # Esperar 4,5 s bloqueaba exactamente el mismo hilo Qt
+                # que transporta Play, Stop y la respuesta del Piano Roll.
+                self.monitor_button.setEnabled(False)
+                self.statusline.setText("Deteniendo captura…")
                 return
-            self.worker = None
+        self._monitor_finished(worker)
+
+    def _monitor_finished(self,worker):
+        # Finalización natural, error o Stop manual: una sola ruta UI.
+        if worker is not None and self.worker is not worker:return
+        self.worker = None
+        self.monitor_button.setEnabled(True)
+        if worker is not None:
+            worker.deleteLater()
         self.recording = False
         self.record_pending = False
         self.record_started = None
@@ -807,7 +1013,7 @@ class MonitorWindow(QMainWindow):
         self.capture_rate.setToolTip(
             "Compresión con pérdidas: salida a 44,1/48 kHz según códec."
             if lossy else
-            "Frecuencia solicitada a PipeWire/PulseAudio. Si la fuente original "
+            "Frecuencia solicitada al sistema de captura. Si la fuente original "
             "es de menor frecuencia, el sistema puede remuestrear; no genera "
             "información ni calidad adicionales.")
 
@@ -1090,15 +1296,19 @@ class MonitorWindow(QMainWindow):
         if not confirm_exit(self):
             event.ignore()
             return
-        # confirm_exit fija la elección inequívoca del usuario.
-        if getattr(self,"_exit_decision",None)=="discard":
-            from project_transaction import discard
-            try:
-                discard(self)
-            except (OSError,ValueError) as exc:
-                QMessageBox.warning(self,"No se pudo descartar la sesión",str(exc))
-                event.ignore()
-                return
+        # Consent has been recorded. Close the visible interface before resource
+        # teardown, and restore it if a final guard cannot complete.
+        import project_exit_guard
+        self.hide()
+        if not getattr(project_exit_guard,"shutdown_director",lambda main:True)(self):
+            self.show()
+            QMessageBox.warning(self,"Motor ocupado","El director todavía está finalizando. Vuelve a intentar salir.")
+            event.ignore()
+            return
+        seq=getattr(getattr(self,"composer_tab",None),"_midi_sequence_dialog",None)
+        if seq is not None:seq.close_for_project_switch()
+        # El descarte irreversible se ejecuta DESPUÉS de terminar motores y
+        # ventanas. Si el cierre falla, la sesión no se pierde por accidente.
         if work is not None:
             work.sep_results.preview.stop()
             work.midi_results.preview.stop()
@@ -1134,6 +1344,7 @@ class MonitorWindow(QMainWindow):
         if self.worker:
             self.worker.stop_capture()
             if not self.worker.wait(10000):
+                self.show()
                 QMessageBox.warning(self, "Captura ocupada",
                                     "El motor todavía está finalizando. Prueba a cerrar de nuevo.")
                 event.ignore()
@@ -1158,19 +1369,92 @@ class MonitorWindow(QMainWindow):
             for canvas in root.findChildren(WaveCanvas):
                 try:canvas.cancel_decode()
                 except RuntimeError:pass
-        for root in roots:
+        pending=[]
+        for root in (*roots,QApplication.instance()):
             for process in root.findChildren(QProcess):
                 try:
-                    if process.state()!=QProcess.NotRunning:
+                    if process.state()!=QProcess.NotRunning and process not in pending:
                         process.blockSignals(True)
                         process.kill()
-                        process.waitForFinished(1800)
-                except RuntimeError:
-                    pass
+                        pending.append(process)
+                except RuntimeError:pass
+        deadline=time.monotonic()+1.8
+        for process in pending:
+            try:
+                if process.state()!=QProcess.NotRunning:
+                    process.waitForFinished(max(1,int((deadline-time.monotonic())*1000)))
+            except RuntimeError:pass
+        # R100: el proyecto puede no tener nombre y algunos módulos han
+        # autoescrito preferencias ANTES del diálogo. Salir sin guardar
+        # revierte esas escrituras al último Guardar explícito.
+        # Se aplica al final, tras cancelar temporizadores y limpiar motores.
+        decision=getattr(self,"_exit_decision",None)
+        if decision=="discard":
+            try:
+                self._record_autosave.stop()
+                from project_transaction import discard
+                discard(self)
+                self._preference_session_guard.rollback()
+            except (OSError,ValueError) as exc:
+                self.show()
+                QMessageBox.warning(self,"No se pudo descartar la sesión",str(exc))
+                event.ignore()
+                return
+        elif decision in ("save","save_as"):
+            self._preference_session_guard.confirm_saved()
+        from project_checkpoint import cleanup
+        try:
+            cleanup(self)
+        except OSError as exc:
+            self.show()
+            QMessageBox.warning(self,"Recuperación pendiente",str(exc))
+            event.ignore()
+            return
+        # Cerrar el trabajador Qt del metrónomo ANTES de destruir los
+        # widgets del Piano Roll. aboutToQuit sigue siendo respaldo, pero
+        # QMainWindow.close() también debe terminar sin QThread huérfanos.
+        piano_tab=getattr(self,"piano_roll_pro_tab",None)
+        recorder=getattr(piano_tab,"recorder",None) if piano_tab else None
+        if recorder is not None:
+            recorder.close()
         event.accept()
 
 
 if __name__ == "__main__":
+    if "--stemmidi-audio-worker" in sys.argv:
+        # Qt y la IA no ejecutan el motor de reproducción MIDI/CoreAudio.
+        from isolated_audio_runtime import run_audio_worker
+        try:
+            code = run_audio_worker()
+        except BaseException as error:
+            print("El proceso de audio falló: " + str(error),
+                  file=sys.stderr, flush=True)
+            code = 2
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(code)
+    if "--stemmidi-director-worker" in sys.argv:
+        # La GUI y el audio permanecen fuera de este proceso de cálculo.
+        from director_isolated_runtime import run_worker
+        try:
+            index = sys.argv.index("--stemmidi-director-worker")
+            exit_code = run_worker(sys.argv[index + 1], sys.argv[index + 2])
+        except BaseException as error:
+            print("No se pudo iniciar el cálculo aislado: " + str(error),
+                  file=sys.stderr, flush=True)
+            exit_code = 2
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(exit_code)
+    if "--stemmidi-neural-train" in sys.argv:
+        # Separate low-priority local process. It cannot see the GUI,
+        # cannot upload corpus files, and leaves only a Review candidate.
+        from neural_music_learning import train_registered
+        try:
+            sys.exit(train_registered())
+        except (OSError,ValueError,PermissionError,RuntimeError) as error:
+            print("ENTRENAMIENTO NO EJECUTADO:",str(error),flush=True)
+            sys.exit(2)
     if "--stemmidi-render" in sys.argv:
         from midi_offline_render import cli
         sys.exit(cli())
@@ -1184,19 +1468,21 @@ if __name__ == "__main__":
         app=QApplication([sys.argv[0]])
         app.setApplicationName("StemMIDI Studio - Intro")
         dialog=IntroVideo()
+        # También en producción: comprobar que el hijo pintó fotogramas,
+        # y no declarar una intro invisible como si se hubiera reproducido.
+        frames=[0]
+        def observe_frame(frame):
+            if frame.isValid():frames[0]+=1
+        dialog.screen_video.videoSink().videoFrameChanged.connect(observe_frame)
         # Optional forensic probe; inactive during normal application use.
         probe=os.environ.get("STEMMIDI_INTRO_QA_LOG")
         if probe:
             import time
-            frames=[0]
             ended=[False]
             start=time.monotonic()
-            def observe_frame(frame):
-                if frame.isValid():frames[0]+=1
             def observe_state(status):
                 if status==dialog.player.MediaStatus.EndOfMedia:
                     ended[0]=True
-            dialog.screen_video.videoSink().videoFrameChanged.connect(observe_frame)
             dialog.player.mediaStatusChanged.connect(observe_state)
         dialog.start()
         QTimer.singleShot(16100,dialog.accept)
@@ -1212,7 +1498,8 @@ if __name__ == "__main__":
                     "error":dialog.player.errorString(),
                 }))
             except OSError:pass
-        os._exit(0)
+        # Retorno 2 = no hubo vídeo visible; el padre puede usar FFplay.
+        os._exit(0 if frames[0]>0 else 2)
     from intro_video import start_external_intro,finish_external_intro,play_intro
     # Launch the APPROVED intro in its own FFplay process. In parallel,
     # construct all tabs while the full 11.375-second VIDEO is visible.
@@ -1220,7 +1507,18 @@ if __name__ == "__main__":
     # removes serial "intro time + GUI construction time" from startup.
     intro_process=start_external_intro()
     intro_played=os.environ.get("STEMMIDI_INTRO_PLAYED")=="1"
-    app=QApplication(sys.argv)
+    # macOS: el arranque simultáneo de Qt podía quitar el foco al hijo
+    # que reproduce el vídeo. Mostrar la intro COMPLETA primero y
+    # construir después la ventana principal, sin competir por Cocoa.
+    if sys.platform=="darwin" and intro_process is not None:
+        intro_played=finish_external_intro(intro_process)
+        intro_process=None
+        if not intro_played:
+            # Respaldo externo seguro: nunca decodificar el vídeo dentro
+            # de la GUI principal. No saltarse el MP4 si Qt no dio fotogramas.
+            from intro_video import play_external_intro
+            intro_played=play_external_intro()
+    app=StemMIDIApplication(sys.argv)
     app.setApplicationName("StemMIDI Studio")
     app.setStyle("Fusion")
     from studio_shell import STYLE_STUDIO
@@ -1230,6 +1528,10 @@ if __name__ == "__main__":
     app.setStyleSheet(STYLE_STUDIO+NEON_GLOBAL_CSS+
         "\nQCheckBox::indicator:checked {image:url('"+str(check)+"');}\n")
     window=MonitorWindow()
+    from neural_music_learning import IdleNeuralTrainingService
+    trainer=IdleNeuralTrainingService(window)
+    window._neural_training_service=trainer
+    app.aboutToQuit.connect(trainer.shutdown)
     if intro_process is not None:
         if not finish_external_intro(intro_process):
             # The Debian fallback stays unchanged. On macOS, no video
@@ -1238,10 +1540,10 @@ if __name__ == "__main__":
                 play_intro()
     elif not intro_played and sys.platform!="darwin":
         play_intro()
-    # La intro debe entregar el primer plano a la interfaz principal.
-    # Mostrar primero y activar en el siguiente ciclo Qt permite que
-    # macOS termine de retirar la ventana independiente del vídeo.
+    # Al terminar el vídeo, la aplicación debe quedar abierta y delante.
+    # Una activación diferida permite a Cocoa retirar el proceso intro.
     window.show()
+    app.bind_main_window(window)
     def _activate_main_after_intro():
         if window.isMinimized():
             window.showNormal()

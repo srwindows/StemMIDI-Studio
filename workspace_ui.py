@@ -173,6 +173,10 @@ class IntegratedWorkspace:
             QMessageBox.warning(self.main,"Operación en curso",
                 "Finaliza o guarda el trabajo actual antes de cambiar de proyecto.")
             return False
+        seq_owner=getattr(self.main,"composer_tab",None)
+        seq=getattr(seq_owner,"_midi_sequence_dialog",None)
+        if seq is not None:
+            seq.close_for_project_switch();seq_owner._midi_sequence_dialog=None
         self.sep_results.preview.clear()
         self.midi_results.preview.clear()
         if self.mixer is not None:
@@ -271,8 +275,10 @@ class IntegratedWorkspace:
         self.saved_audio.focus_folder=None
         self.saved_midi.focus_file=None
         self.saved_midi.focus_folder=None
-        self.saved_audio.refresh()
-        self.saved_midi.refresh()
+        # Cargar los listados sin decodificar automáticamente todos los medios
+        # antes de que aparezcan sus archivos en los módulos.
+        self.saved_audio.refresh(autopreview=False)
+        self.saved_midi.refresh(autopreview=False)
         if self.drum_module is not None:
             self.drum_module.refresh_sources()
         if self.vocal_module is not None:

@@ -31,11 +31,13 @@ def install(main):
     # mismas señales del historial. No crear otro historial ni otro Reset.
     history=sep.settings_history
     undo,redo=history.undo_button,history.redo_button
-    reset=next(b for b in tools.findChildren(QPushButton) if b.text()=='Reset')
+    reset=history.reset_button
     p=sep.presets
     row=p.layout()
     for button in (undo,redo,reset):
-        assert _remove_from_layout(tools.body,button)
+        # The widget may already have been detached by a responsive
+        # layout pass. Reparent below either way; no fatal startup assert.
+        _remove_from_layout(tools.body,button)
         button.setMinimumHeight(25)
         button.setMaximumHeight(27)
         button.setMinimumWidth(0)
@@ -92,7 +94,7 @@ def install(main):
     frame=sep._setup_frame
     setup=frame.layout()
     # El botón de modelos se traslada desde la columna del formulario.
-    assert _remove_from_layout(setup,sep.manage_models_btn)
+    _remove_from_layout(setup,sep.manage_models_btn)
     sep.profile.setMinimumWidth(0)
     setup.removeWidget(sep.profile)
     setup.addWidget(sep.profile,1,1,1,4)
@@ -101,8 +103,8 @@ def install(main):
         'Instalar y activar un modelo de separación. El selector está arriba.')
 
     # Los botones Separar y Cancelar son los originales (mismo motor).
-    assert _remove_from_layout(run.body,sep.go)
-    assert _remove_from_layout(run.body,sep.cancel_button)
+    _remove_from_layout(run.body,sep.go)
+    _remove_from_layout(run.body,sep.cancel_button)
     action_line=QHBoxLayout()
     action_line.setSpacing(5)
     action_line.setContentsMargins(1,0,1,0)

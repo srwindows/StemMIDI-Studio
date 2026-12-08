@@ -167,7 +167,10 @@ class MidiAudioExpanded(QWidget):
         inst.addWidget(self.instrument_channel)
         self.bank=QComboBox(self.instrument_panel)
         self.bank.setObjectName("midiAudioSoundfont")
-        self.bank.addItem("Banco General MIDI (FluidR3 integrado)",None)
+        self.bank.addItem("Banco General MIDI (predeterminado)",None)
+        integrated=system_soundfont()
+        if integrated and integrated.is_file():
+            self.bank.addItem("FluidR3 GM · SoundFont integrado",str(integrated))
         for label,path in (
             ("FluidR3 GM","/usr/share/sounds/sf2/FluidR3_GM.sf2"),
             ("TimGM 6 MB","/usr/share/sounds/sf2/TimGM6mb.sf2"),
@@ -1051,11 +1054,8 @@ class MidiAudioExpanded(QWidget):
             if not slider.isSliderDown():slider.setValue(min(position,duration))
         slider.setEnabled(bool(player._origin is not None and duration>0))
         clock.setText(f"{timecode(position)} / {timecode(duration)}")
-        values=player._measured_vu.levels
-        index=int(position/100)
-        if active and not player._paused and 0<=index<len(values):
-            gain=player.volume.value()/100.0
-            meter.set_levels(*(min(1.0,max(0.0,x*gain)) for x in values[index]))
+        if active and not player._paused:
+            meter.set_levels(*player._measured_vu.sample_at(position))
         else:meter.set_levels(0,0,0,0)
 
     def _refresh_players(self):

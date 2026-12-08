@@ -17,11 +17,13 @@ class StereoMeter(QWidget):
         self.rms = [0., 0.]
         self.peaks = [0., 0.]
         self.held = [0., 0.]
+        self.setToolTip("Barra: pico PCM actual L/R; marca blanca: pico retenido; escala dBFS.")
 
     def set_levels(self, l, r, lp, rp):
+        if not any((l,r,lp,rp)) and not any((*self.rms,*self.peaks,*self.held)):return
         self.rms = [l, r]
         self.peaks = [lp, rp]
-        self.held = [max(lp, self.held[0] * .993), max(rp, self.held[1] * .993)]
+        self.held = [max(lp, self.held[0] * .90), max(rp, self.held[1] * .90)] if any((l,r,lp,rp)) else [0.,0.]
         self.update()
 
     @staticmethod
@@ -40,18 +42,19 @@ class StereoMeter(QWidget):
             p.drawText(QRectF(0, y, 22, 15), Qt.AlignVCenter, ch)
             count = max(10, int(width / 12))
             pitch = width / count
-            level = self.norm(self.rms[i])
+            level = self.norm(max(self.rms[i],self.peaks[i]))
             for n in range(count):
                 x = left + n * pitch
                 q = (n + 1) / count
                 bg = QColor("#1c2936")
                 active = QColor("#2dc8a8") if q < .72 else (QColor("#f3ba56") if q < .91 else QColor("#f36b69"))
                 p.setPen(Qt.NoPen)
-                p.setBrush(active if q <= level else bg)
+                p.setBrush(active if n/count < level else bg)
                 p.drawRoundedRect(QRectF(x, y, max(2., pitch - 2.), 11), 2, 2)
-            pkx = left + self.norm(self.held[i]) * width
-            p.setPen(QPen(QColor("#edf8ff"), 2))
-            p.drawLine(int(pkx), y-2, int(pkx), y+13)
+            if self.held[i]>0.001:
+                pkx = left + self.norm(self.held[i]) * width
+                p.setPen(QPen(QColor("#edf8ff"), 2))
+                p.drawLine(int(pkx), y-2, int(pkx), y+13)
         p.setFont(QFont("Sans", 8))
         p.setPen(QColor("#8394a8"))
         # Evitar amontonar una escala de siete marcas en un VU compacto.

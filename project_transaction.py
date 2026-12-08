@@ -30,24 +30,12 @@ def _files(root):
             and inside(path,root)}
 
 
-def begin(main):
-    project=getattr(main,"project_dir",None)
-    if not project:return
-    root=Path(project).resolve()
-    # Una sesión interrumpida sin guardar debe restaurar también los
-    # archivos pendientes de eliminar, incluso tras un cierre anormal.
-    from safe_file_delete import rollback_deletions
-    rollback_deletions(root)
-    temp=root/"temporales"
-    manifest=Path(main.project_path) if getattr(main,"project_path",None) else None
-    main._project_transaction={
-        "root":root,
-        "previous":set(_files(temp)),
-        "temp_metadata":{rel:path.read_bytes() for rel,path in _files(temp).items()
-                         if path.suffix.lower()==".json" and path.stat().st_size<2_000_000},
-        "manifest":manifest,
-        "manifest_bytes":manifest.read_bytes() if manifest and manifest.is_file() else None,
-    }
+def begin(main, *, new_project=False, created_root=False):
+    """Establece el punto de recuperación confirmado de la sesión."""
+    if not getattr(main,"project_dir",None):
+        return
+    from project_checkpoint import prepare
+    return prepare(main,new_project=new_project,created_root=created_root)
 
 
 def _staged(root):
@@ -170,73 +158,10 @@ def commit_staged(project,index=None,progress=None):
 
 
 def discard(main):
-    """No guardar manifiesto, ajustes ni archivos NUEVOS de temporales."""
-    tx=getattr(main,"_project_transaction",None)
-    if not tx:return []
-    root=tx["root"];temp=root/"temporales"
-    if not root.is_dir() or not inside(temp,root):
-        raise ValueError("Proyecto no válido durante descarte")
-    # Eliminar archivos no es Guardar. Recuperar antes de la limpieza
-    # de temporales: el archivo devuelto puede ser anterior a esta sesión.
-    from safe_file_delete import rollback_deletions,pending_deletions
-    pending=pending_deletions(root)
-    current_paths=set(_files(temp))
-    for entry in pending:
-        source=Path(entry["original"])
-        if inside(source,temp):
-            current_paths.add(str(source.relative_to(temp)))
-    current_paths={p for p in current_paths if not (
-        p.startswith(".pendientes_eliminar/") or
-        p==".eliminaciones_pendientes.json")}
-    anticipated=current_paths-tx["previous"]
-    from project_progress import ProjectProgress
-    progress=ProjectProgress(main,"Descartando cambios no guardados",
-           steps=len(pending)+len(anticipated)+1)
-    try:
-        rollback_deletions(root,progress=progress)
-        current=_files(temp)
-        fresh=set(current)-tx["previous"]
-        # Sólo archivos creados en esta sesión. Los antiguos, incluso temporales,
-        # se conservan para evitar perder trabajos de sesiones anteriores.
-        removed=[]
-        for rel in sorted(fresh,reverse=True):
-            path=current[rel]
-            if not inside(path,temp) or path.is_symlink():continue
-            progress.message(f"Descartando temporal {len(removed)+1}/{len(fresh)}: {path.name}")
-            path.unlink()
-            removed.append(path)
-            progress.stage(f"Temporal retirado {len(removed)}/{len(fresh)}: {path.name}")
-        for rel,data in tx["temp_metadata"].items():
-            path=temp/rel
-            if not inside(path,temp):continue
-            path.parent.mkdir(parents=True,exist_ok=True)
-            fd,partial=tempfile.mkstemp(prefix=".stem_state_",dir=path.parent)
-            try:
-                with os.fdopen(fd,"wb") as stream:stream.write(data)
-                os.replace(partial,path)
-            finally:Path(partial).unlink(missing_ok=True)
-        for folder in sorted((x for x in temp.rglob("*") if x.is_dir() and not x.is_symlink()),
-                             key=lambda x:len(x.parts),reverse=True):
-            try:folder.rmdir()
-            except OSError:pass
-        previous=tx["manifest_bytes"];manifest=tx["manifest"]
-        if manifest is not None:
-            if previous is None and manifest.exists():
-                # Nunca borrar el manifiesto de un proyecto ya creado: preferible
-                # no tocarlo en ausencia de estado previo.
-                pass
-            elif previous is not None and manifest.read_bytes()!=previous:
-                handle,tmp=tempfile.mkstemp(prefix=".stem_revert_",dir=manifest.parent)
-                try:
-                    with os.fdopen(handle,"wb") as f:
-                        f.write(previous);f.flush();os.fsync(f.fileno())
-                    os.replace(tmp,manifest)
-                finally:Path(tmp).unlink(missing_ok=True)
-        progress.stage("Metadatos y manifiesto restaurados")
-        progress.complete("Cambios descartados y archivos recuperados")
-        return removed
-    finally:
-        progress.close()
+    """Volver al último guardado, o cancelar un proyecto nuevo no confirmado."""
+    from project_checkpoint import discard as rollback_checkpoint
+    return rollback_checkpoint(main)
+
 
 def commit_edited_midi(editor,project):
     """Aplicar notas al MISMO MIDI del proyecto, no crear _piano_nuevo_N.mid.

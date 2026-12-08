@@ -67,7 +67,9 @@ def choose_soundfont(card):
     from PySide6.QtCore import QUrl
     locations=soundfont_locations(card)
     initial=str(locations[0] if locations else Path.home())
-    dialog=QFileDialog(card,"Cargar banco de sonidos SF2",initial,"SoundFont 2 (*.sf2);;Todos los archivos (*)")
+    from route_memory import start,remember
+    title="Cargar banco de sonidos SF2";mask="SoundFont 2 (*.sf2);;Todos los archivos (*)"
+    dialog=QFileDialog(card,title,start(title,mask,"open",initial),mask)
     dialog.setFileMode(QFileDialog.ExistingFile)
     dialog.setAcceptMode(QFileDialog.AcceptOpen)
     sidebar=[QUrl.fromLocalFile(str(folder)) for folder in locations]
@@ -76,6 +78,7 @@ def choose_soundfont(card):
     if dialog.exec()!=QFileDialog.Accepted:return
     files=dialog.selectedFiles()
     if not files:return
+    remember(title,mask,"open",files)
     if soundfont_file(card,files[0]):
         expanded=getattr(card,"expanded_view",None)
         if expanded is not None:expanded.refresh_soundfont()

@@ -23,6 +23,8 @@ def load_model():
     workspace=os.getenv('STEMMIDI_WORKSPACE')
     if workspace:roots.append(Path(workspace))
     if hasattr(sys,'_MEIPASS'):roots.insert(0,Path(sys._MEIPASS))
+    from studio_paths import external_music_model
+    roots.insert(0,external_music_model(__file__,FILE).parent)
     for root in roots:
         try:
             obj=json.loads((root/FILE).read_text(encoding='utf8'))

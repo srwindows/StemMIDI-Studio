@@ -1,12 +1,14 @@
 """StemMIDI Drum AI: trained style-conditioned probabilistic MIDI drum generator.
 
-The weights are learned on Debian from drum pattern MIDI files. The packaged
-model contains aggregate statistics and motif counts, NOT source MIDI tracks.
+The weights are retrained from verified GM drum MIDI 4/4 on the Mac. The
+packaged model contains aggregate statistics, NOT original MIDI tracks.
 No network, Torch download, or runtime training is required.
 """
 from __future__ import annotations
 from pathlib import Path
 from collections import defaultdict
+from functools import lru_cache
+import sys
 import json
 import random
 import secrets
@@ -21,7 +23,15 @@ ORDER=("kick","snare","clap","hat_closed","hat_open","tom",
 
 def model_path():
     here=Path(__file__).resolve().parent
+    # En macOS congelado PyInstaller usa una carpeta temporal _MEI;
+    # el corpus reentrenado permanece junto a la app en Contents/Resources.
+    executable=Path(sys.executable).resolve()
+    contents=executable.parent.parent
+    from studio_paths import external_music_model
     for guess in (
+        external_music_model(__file__,MODEL_NAME),
+        contents/"Resources"/MODEL_NAME,
+        contents/"Frameworks"/MODEL_NAME,
         here/MODEL_NAME,
         here.parent/MODEL_NAME,
         here.parent/"ai_models"/MODEL_NAME,
@@ -31,8 +41,14 @@ def model_path():
     raise FileNotFoundError(
         "No está integrado el modelo de batería entrenado: "+MODEL_NAME)
 
+@lru_cache(maxsize=3)
+def _read_cached_model(path):
+    return json.loads(Path(path).read_text(encoding="utf8"))
+
 def load_model(path=None):
-    model=json.loads(Path(path or model_path()).read_text(encoding="utf8"))
+    # Piano Roll y Compositor 03 comparten el MISMO motor en memoria;
+    # no procesar dos veces los 4MB de perfiles ni duplicar la RAM.
+    model=_read_cached_model(str(Path(path or model_path()).resolve()))
     if model.get("format")!="stemmidi-drums-statistical-gen-v1":
         raise ValueError("Versión incompatible del modelo de batería")
     if model.get("training",{}).get("files_train",0)<100:
@@ -42,10 +58,10 @@ def load_model(path=None):
     return model
 
 def available_styles(model):
-    """Expose every verified genre/substyle and the 13 General MIDI aggregates."""
+    """Expose every verified genre/substyle and the 13 GM aggregates."""
     from drum_style_catalog import style_options
-    from genre_rhythm_trained import load as load_gm_aggregates
-    return style_options(model,load_gm_aggregates())
+    from genre_rhythm_trained import load as load_roland_aggregates
+    return style_options(model,load_roland_aggregates())
 
 
 def available_patterns(model,style):

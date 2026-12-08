@@ -101,7 +101,12 @@ def start_external_intro():
     La duración, el audio y el vídeo originales NO se alteran.
     El programa trabaja en memoria mientras FFplay reproduce la intro.
     """
-    if os.environ.get("STEMMIDI_INTRO_PLAYED") == "1":
+    # En macOS no usar el legado INTRO_PLAYED para omitir el vídeo:
+    # se heredaba de lanzadores de pruebas y podía ocultar la intro.
+    # Solo el indicador explícito de QA desactiva el vídeo de arranque.
+    if os.environ.get("STEMMIDI_SKIP_INTRO")=="1":
+        return None
+    if sys.platform!="darwin" and os.environ.get("STEMMIDI_INTRO_PLAYED")=="1":
         return None
     video=intro_path()
     if not video.is_file():
@@ -150,8 +155,12 @@ def finish_external_intro(process):
     is_child=getattr(process,"_stemmidi_intro_child",False)
     # Hard deadline measured from LAUNCH, not from completion of window
     # construction. Never leave a stuck video over the main application.
+    # El binario macOS se autoextrae e importa PySide6 antes de reproducir.
+    # En discos externos saturados puede consumir bastante más que 6 s:
+    # 17.5 s cortaba el proceso antes de mostrar la intro completa.
+    # Dar tiempo a la inicialización más los 11.375 s del MP4 aprobado.
     timeout=(
-        max(.1,17.5-(time.monotonic()-process._stemmidi_intro_start))
+        max(.1,42.0-(time.monotonic()-process._stemmidi_intro_start))
         if is_child else 25)
     try:
         status=process.wait(timeout=timeout)
@@ -162,18 +171,58 @@ def finish_external_intro(process):
             process.kill()
             process.wait()
         if is_child:
-            # A damaged video cannot delay the application again.
-            os.environ["STEMMIDI_INTRO_PLAYED"]="1"
-            return True
+            # Evitar convertir un timeout en un falso éxito de vídeo.
+            print("StemMIDI: timeout de intro; se intentará reproductor alternativo.",
+                  file=sys.stderr,flush=True)
+            return False
         return False
     if is_child:
-        # Return even if the child failed: unlike R24, NEVER fall back to a
-        # Qt QMediaPlayer inside the main app and re-create its deadlock.
-        os.environ["STEMMIDI_INTRO_PLAYED"]="1"
-        return True
+        # Una intro fallida NO equivale a una intro reproducida.
+        # No ejecutar nunca un QMediaPlayer dentro del proceso principal
+        # para recuperar el error: podría bloquear el motor de audio.
+        if status==0:
+            os.environ["STEMMIDI_INTRO_PLAYED"]="1"
+            return True
+        print("StemMIDI: el reproductor de la intro terminó con código %s" % status,
+              file=sys.stderr,flush=True)
+        return False
     if status!=0:return False
     os.environ["STEMMIDI_INTRO_PLAYED"]="1"
     return True
+
+
+def activate_intro_on_macos():
+    """Solicita foco real Cocoa para el hijo de la intro, sin AppleScript/TCC.
+
+    Qt.raise_()/activateWindow() no obliga a pasar al primer plano al hijo
+    lanzado desde un proceso que estaba en segundo plano (Finder/Terminal).
+    """
+    if sys.platform!="darwin":
+        return False
+    try:
+        import ctypes
+        from ctypes import c_void_p,c_char_p,c_bool,c_ulong,CFUNCTYPE
+        lib=ctypes.CDLL("/usr/lib/libobjc.A.dylib")
+        get_class=lib.objc_getClass
+        get_class.argtypes=[c_char_p]
+        get_class.restype=c_void_p
+        get_sel=lib.sel_registerName
+        get_sel.argtypes=[c_char_p]
+        get_sel.restype=c_void_p
+        objc_send=ctypes.cast(lib.objc_msgSend,c_void_p).value
+        msg_obj=CFUNCTYPE(c_void_p,c_void_p,c_void_p)(objc_send)
+        msg_void_bool=CFUNCTYPE(None,c_void_p,c_void_p,c_bool)(objc_send)
+        msg_bool_uint=CFUNCTYPE(c_bool,c_void_p,c_void_p,c_ulong)(objc_send)
+        app_cls=get_class(b"NSApplication")
+        app=msg_obj(app_cls,get_sel(b"sharedApplication"))
+        if app:
+            msg_void_bool(app,get_sel(b"activateIgnoringOtherApps:"),True)
+        running_cls=get_class(b"NSRunningApplication")
+        running=msg_obj(running_cls,get_sel(b"currentApplication"))
+        return bool(running and msg_bool_uint(
+            running,get_sel(b"activateWithOptions:"),3))
+    except (OSError,ValueError,AttributeError,TypeError):
+        return False
 
 
 class IntroVideo(QDialog):
@@ -210,7 +259,17 @@ class IntroVideo(QDialog):
         self.show()
         self.raise_()
         self.activateWindow()
+        # El vídeo del hijo debe aparecer sobre cualquier otra aplicación.
+        # Cocoa necesita solicitud de activación adicional fuera del foco Qt.
+        if sys.platform=="darwin":
+            QTimer.singleShot(50,self._bring_front)
+            QTimer.singleShot(350,self._bring_front)
         QTimer.singleShot(0, self.player.play)
+
+    def _bring_front(self):
+        activate_intro_on_macos()
+        self.raise_()
+        self.activateWindow()
 
     def _status(self, state):
         if state in (QMediaPlayer.MediaStatus.EndOfMedia,

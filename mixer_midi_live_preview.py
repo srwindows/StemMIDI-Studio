@@ -56,7 +56,7 @@ class MixerMidiLivePreview(QObject):
         kwargs.pop("device",None)
         # Match the output already selected for the audio preview in Qt.
         # On this Mac, Qt prefers stereo USB Audio while PortAudio defaults to
-        # the 4-channel GM: not matching would silently change speakers.
+        # the 4-channel FANTOM: not matching would silently change speakers.
         try:
             from preview_player import AudioRoute
             selected=AudioRoute.current_id()

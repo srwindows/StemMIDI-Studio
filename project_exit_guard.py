@@ -20,7 +20,8 @@ def ask_exit_choice(main):
         f"Proyecto actual: {name}\n\n"
         "Guardar: actualiza el proyecto.\n"
         "Guardar como…: crea otra copia con nombre y ubicación propios.\n"
-        "Salir sin guardar: descarta los cambios no guardados.\n"
+        "Salir sin guardar: vuelve al último guardado manual o automático.\n"
+        "Si nunca guardaste el proyecto nuevo, se eliminará su carpeta y trabajo.\n"
         "Cancelar: vuelve al programa sin perder lo que estás haciendo."
     )
     dialog.setStandardButtons(QMessageBox.NoButton)
@@ -53,20 +54,13 @@ def confirm_exit(main):
     if decision=="cancel":return False
     if decision=="discard":return True
 
-    if not getattr(main,"project_dir",None):
-        QMessageBox.warning(
-            main,"Proyecto sin nombre",
-            "No hay un proyecto con nombre y carpeta para guardar.\n"
-            "Crea o abre primero un proyecto desde Inicio. "
-            "El programa permanecerá abierto para no perder tu trabajo.")
-        return False
 
     # El editor de Piano Roll integrado se materializa al guardar proyecto.
     # Las ventanas auxiliares de edición MIDI mantienen copias en memoria:
     # no se pueden declarar guardadas sin solicitar antes su propio archivo.
     from piano_roll import PianoRollDialog
     dirty=[dlg for dlg in main.findChildren(PianoRollDialog)
-           if dlg.dirty and dlg is not main.workbench.piano]
+           if dlg.dirty and dlg is not main.workbench.piano and not (hasattr(dlg,"write_project_documents") and getattr(main,"project_dir",None))]
     if dirty:
         editor=dirty[0]
         editor.show()
@@ -83,10 +77,15 @@ def confirm_exit(main):
         if decision=="save":
             return bool(save_project(main,show_confirmation=False))
         if decision=="save_as":
+            unnamed=not getattr(main,"project_dir",None)
             success=bool(save_project_as(main,show_confirmation=False))
-            # Guardar como confirma la copia nueva, no la sesión original.
-            # Al cerrar, se descartan los cambios originales, sin publicarlos.
-            if success:main._exit_decision="discard"
+            # Named project: Save As creates a copy while leaving original
+            # uncommitted. Unnamed project: this IS the first real save, so
+            # never discard the newly named destination on exit.
+            if success and not unnamed:
+                main._exit_decision="discard"
+            elif success:
+                main._exit_decision="save"
             return success
     except Exception as error:
         QMessageBox.warning(main,"No se pudo guardar el proyecto",

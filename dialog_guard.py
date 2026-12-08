@@ -74,7 +74,7 @@ def _prepare(dialog,owner=None,modal=False):
         # que fijar el tipo Dialog y StayOnTop juntos TRAS asignar el padre.
         if modal:dialog.setWindowModality(Qt.WindowModal)
         flags=((dialog.windowFlags() & ~Qt.WindowType_Mask)
-               | Qt.Dialog | Qt.WindowStaysOnTopHint)
+               | Qt.Dialog )
         if dialog.windowFlags()!=flags:
             dialog.setWindowFlags(flags)
         dialog.setAttribute(Qt.WA_DeleteOnClose,False)
@@ -195,8 +195,14 @@ def install(app,main=None):
         _ORIGINALS[method]=getattr(QFileDialog,method)
         setattr(QFileDialog,method,staticmethod(_static_file(kind)))
     observer=_FocusObserver(app)
-    app.installEventFilter(observer)
     app._stem_dialog_focus_observer=observer
+    if not getattr(app,'_floating_policy_deferred',False) and not __import__('os').environ.get('STEMMIDI_DIRECTOR_HEADLESS'):
+        activate_observer(app)
+
+def activate_observer(app):
+    observer=getattr(app,'_stem_dialog_focus_observer',None)
+    if observer is not None and not getattr(app,'_stem_dialog_focus_active',False):
+        app.installEventFilter(observer);app._stem_dialog_focus_active=True
 
 def bind_manager(module_manager):
     global _MANAGER

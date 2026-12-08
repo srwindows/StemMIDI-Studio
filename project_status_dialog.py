@@ -84,7 +84,12 @@ def project_status(project_dir,manifest=None):
     declared_dir=payload.get("project_dir","") if valid else ""
     declared_mismatch=bool(declared_dir and
                            Path(str(declared_dir)).expanduser().resolve()!=root)
+    launchers=sorted(root.glob("*.stemmidi")) if exists else []
+    launchers=[f for f in launchers if f.is_file() and not f.is_symlink()]
+    launcher=next((p for p in launchers if p.stem==(
+        str(payload.get("project_name")) if valid else root.name)),None)
     return {
+        "launcher":str(launcher) if launcher else "",
         "name":str(payload.get("project_name",root.name)) if valid else root.name,
         "root":str(root),"root_exists":exists,
         "manifest":str(selected) if selected else "",
@@ -143,10 +148,18 @@ class ProjectStatusDialog(QDialog):
             info.addWidget(label,row,1)
             return label
         self.folder_label=add("Carpeta real:",0)
-        self.file_label=add("Archivo JSON:",1)
+        self.file_label=add("Abrir con doble clic:",1)
         self.saving_label=add("Última escritura:",2)
         self.status_label=add("Estado comprobado:",3)
         layout.addWidget(mainpanel)
+        self.preview_image=QLabel(self)
+        self.preview_image.setObjectName("projectSavedThumbnail")
+        self.preview_image.setFixedHeight(152)
+        self.preview_image.setAlignment(Qt.AlignCenter)
+        self.preview_image.setStyleSheet(
+           "QLabel{background:#0a2038;border:1px solid #3d89a6;"
+           "border-radius:6px;color:#a9dae9;}")
+        layout.addWidget(self.preview_image)
 
         self.modules_label=QLabel(self)
         self.modules_label.setObjectName("section")
@@ -192,8 +205,26 @@ class ProjectStatusDialog(QDialog):
         # Una carpeta + un archivo, claramente separados.
         self.folder_label.setText(data["root"]+"/" if data["root_exists"]
                                   else data["root"]+"  · NO EXISTE")
-        self.file_label.setText(data["filename"]+
-               "  (archivo, no otra carpeta)")
+        self.file_label.setText(
+            (Path(data["launcher"]).name+"  (.stemmidi)"
+             if data["launcher"] else
+             data["filename"]+"  (formato anterior)"))
+        try:
+            from PySide6.QtGui import QPixmap
+            from project_document import document_preview
+            launcher=data["launcher"]
+            if launcher:
+                preview=document_preview(launcher)
+                pixmap=QPixmap()
+                if pixmap.loadFromData(preview):
+                    self.preview_image.setPixmap(pixmap.scaled(
+                        540,145,Qt.KeepAspectRatio,
+                        Qt.SmoothTransformation))
+                else:self.preview_image.setText("Vista previa no disponible")
+            else:self.preview_image.setText(
+                "La vista previa se creará al guardar el proyecto.")
+        except (OSError,ValueError,TypeError):
+            self.preview_image.setText("Vista previa no disponible")
         self.saving_label.setText(data["saved_at"] or "Sin confirmación de escritura")
         self.status_label.setText(
             "JSON válido, presente en disco" if data["valid"]

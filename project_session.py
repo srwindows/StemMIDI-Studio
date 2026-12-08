@@ -20,7 +20,12 @@ def _safe_files(root):
     root=Path(root).resolve()
     assert root.is_dir() and not root.is_symlink()
     for item in root.rglob("*"):
-        if "backup" in item.relative_to(root).parts[:1]:continue
+        # Los puntos de recuperación no forman parte del proyecto guardado:
+        # ni duplicarlos, ni introducirlos en manifiestos ni ZIP.
+        if item.relative_to(root).parts[0] in (
+                "backup",".stemmidi_savepoint",
+                ".stemmidi_savepoint.pending",".stemmidi_savepoint.previous"):
+            continue
         if item.is_symlink():
             raise ValueError("Enlace simbólico no admitido en la copia: "+str(item))
         if item.is_file():
@@ -204,6 +209,10 @@ def clone_project(root,new_parent,new_name,progress=None):
         ".stem_copy_"+uuid4().hex)
     # Jamás seguir enlaces simbólicos hacia archivos de otros proyectos.
     for item in root.rglob("*"):
+        if item.relative_to(root).parts[0] in (
+                ".stemmidi_savepoint",".stemmidi_savepoint.pending",
+                ".stemmidi_savepoint.previous"):
+            continue
         if item.is_symlink():
             raise ValueError("Guardar como no admite enlaces externos: "+str(item))
     if progress is not None:
@@ -230,6 +239,12 @@ def clone_project(root,new_parent,new_name,progress=None):
             progress.end_media(src.name)
             return dest
         shutil.copytree(root,staging,symlinks=False,
+                        ignore=lambda directory,names: (
+                            [n for n in names if n.startswith(".stemmidi_savepoint")
+                             or n.endswith(".stemmidi")]
+                            if Path(directory).resolve()==root else
+                            [n for n in names if n.startswith(".stemmidi_session_")]
+                            if Path(directory).resolve()==root/"backup" else []),
                         copy_function=copy_with_progress)
         if progress is not None:
             progress.stage(f"{copied_count[0]} archivos del proyecto copiados")

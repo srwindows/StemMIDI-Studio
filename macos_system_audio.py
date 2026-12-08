@@ -1,7 +1,7 @@
 """Captura nativa del audio de macOS y entradas USB.
 
 En Sonoma, ScreenCaptureKit puede leer el audio del sistema, incluido el
-sonido de YouTube enviado a interfaz MIDI USB, sin usar el bus de entrada del
+sonido de YouTube enviado a sintetizador MIDI externo, sin usar el bus de entrada del
 instrumento. No altera la salida predeterminada del Mac.
 """
 from __future__ import annotations
@@ -33,6 +33,11 @@ def system_audio_helper():
         locations.append(resource_root(__file__)/"vendor/native/bin/stemmidi-system-audio")
     except (OSError,ImportError):
         pass
+    portable=os.environ.get("STEMMIDI_PORTABLE_RESOURCES","").strip()
+    if portable:
+        res=Path(portable).resolve()
+        locations.extend((res/"vendor/native/bin/stemmidi-system-audio",
+                          res.parent/"Frameworks/vendor/native/bin/stemmidi-system-audio"))
     locations.append(Path(__file__).resolve().parent.parent/"native/bin/stemmidi-system-audio")
     for p in locations:
         if p.is_file() and os.access(p,os.X_OK):
@@ -205,6 +210,11 @@ def system_audio_library():
         )
     except (ImportError, OSError):
         pass
+    portable=os.environ.get("STEMMIDI_PORTABLE_RESOURCES","").strip()
+    if portable:
+        res=Path(portable).resolve()
+        locations.extend((res/"vendor/native/lib/libstemmidi-capture.dylib",
+                          res.parent/"Frameworks/vendor/native/lib/libstemmidi-capture.dylib"))
     locations.append(
         Path(__file__).resolve().parent.parent / "native/lib/libstemmidi-capture.dylib"
     )

@@ -25,7 +25,13 @@ from console_audio_engine import DEFAULT_CHANNEL, _biquad
 try:
     from pedalboard import Reverb, Delay, Compressor
 except ImportError:
-    Reverb = Delay = Compressor = None
+    # Las tres cadenas básicas también deben funcionar en el Mac autónomo
+    # aunque el plugin externo Pedalboard no esté instalado.
+    from stemmidi_fallback_fx import (
+        IntegratedReverb as Reverb,
+        IntegratedDelay as Delay,
+        IntegratedCompressor as Compressor,
+    )
 
 from stemmidi_sample_delay import SampleDelay
 from stemmidi_channel_eq import ChannelEQ
@@ -67,11 +73,11 @@ class TabBusEffects:
         self.channel_map = {}
         # Solo muestras reales de salida. La visualización FFT se calcula
         # en Qt, nunca dentro del callback CoreAudio.
-        self.master_scope = deque(maxlen=14)
+        self.master_scope = deque(maxlen=48)
         # PCM real: señal original del canal, retorno de cada BUS y máster.
         # Los buffers son cortos y se leen solo desde la GUI.
         self.source_scope = {}
-        self.bus_scope = {i:deque(maxlen=14) for i in range(1,33)}
+        self.bus_scope = {i:deque(maxlen=48) for i in range(1,33)}
         self.scope_source = None
         self.eq16 = {i:[0.]*16 for i in range(1,33)}
         self._eq16_filters = {}
@@ -311,7 +317,7 @@ class TabBusEffects:
     def _scope_append(self,selected,original,buses,master,frames):
         if frames<=0:return
         if selected and original is not None:
-            buffer=self.source_scope.setdefault(selected,deque(maxlen=14))
+            buffer=self.source_scope.setdefault(selected,deque(maxlen=48))
             buffer.append(original[::2].copy())
         for index,stereo in buses.items():
             self.bus_scope[index].append(stereo[::2].copy())
@@ -443,20 +449,23 @@ class TabBusEffects:
         return np.asarray(a,dtype=np.float32)
 
     def _plugin_process(self,plugin,a,frames,bus,uid=""):
-        # Pedalboard acepta (canales, frames) y conserva el estado reset=False.
+        # Audio PCM en el motor: (frames, 2). Pedalboard devuelve
+        # (2, frames); los EQ/Delay JUCE usan process_stereo directamente.
         try:
-            output=plugin.process(np.ascontiguousarray(a.T),
-                       RATE,buffer_size=frames,reset=False)
-            output=np.asarray(output)
+            if isinstance(plugin,(SampleDelay,ChannelEQ)):
+                output=plugin.process_stereo(a)
+            else:
+                output=plugin.process(np.ascontiguousarray(a.T),
+                          RATE,buffer_size=frames,reset=False)
+            output=np.asarray(output,dtype=np.float32)
             if output.shape==(2,frames):
-                output=output.T.copy()
-            elif output.shape != a.shape:
-                raise ValueError("El plugin devolvió distinto número de muestras")
+                output=np.ascontiguousarray(output.T)
+            if output.shape!=a.shape:
+                raise ValueError("El plugin devuelve un número de canales o frames incorrecto")
             if not np.isfinite(output).all():
                 raise ValueError("El plugin devolvió muestras no finitas")
-            return output.astype(np.float32,copy=False)
+            return output
         except Exception as exc:
-            # Fallo de terceros: pasar audio sin procesar y conservar transporte.
             if uid:
                 self._plugin_failures[uid]=str(exc)
                 for slot in self.plugins[bus]:
@@ -684,12 +693,11 @@ class TabBusEffects:
                     if dest not in routes:
                         routes[dest]=np.zeros((frames,2),np.float32)
                     routes[dest]+=processed*amount
-            # Channel FX VU reads the actual direct FX return, not the
-            # auxiliary BUS feed. With no channel FX, FX VU is silent.
-            # Bus and MASTER VUs remain completely independent.
-            displayed=(clean if route["dry_enabled"] else
-                       channel_fx_out if channel_fx_out is not None else
-                       np.zeros_like(clean))
+            # El VU de pista mide la señal realmente enviada: DIRECTO
+            # limpio si está seleccionado o PROCESADA incluso si no hay
+            # inserts FX. Antes daba 0.0 cuando no había FX, aunque la
+            # pista SONABA a través del BUS: causa de VU desaparecidos.
+            displayed=clean if route.get("dry_enabled",False) else processed
             peaks[name]=(float(np.max(np.abs(displayed[:,0]))),
                          float(np.max(np.abs(displayed[:,1]))))
             if live.recording and cfg.get("arm"):
@@ -735,6 +743,20 @@ class TabBusEffects:
         live.blocks+=1
         maximum=np.max(np.abs(mix),axis=0)
         live.master_peaks=(float(maximum[0]),float(maximum[1]))
+        # La pestaña sustituye el callback original: acumular picos aquí,
+        # o el refresco GUI drena un acumulador siempre vacío.
+        pending=live._meter_pending
+        for channel,pair in peaks.items():
+            prior=pending.get(channel,(0.,0.))
+            pending[channel]=(max(prior[0],pair[0]),max(prior[1],pair[1]))
+        prior=live._meter_pending_master
+        live._meter_pending_master=(
+            max(prior[0],live.master_peaks[0]),
+            max(prior[1],live.master_peaks[1]))
+        pending_bus=live._meter_pending_bus
+        for bus,pair in bus_peaks.items():
+            prior=pending_bus.get(bus,(0.,0.))
+            pending_bus[bus]=(max(prior[0],pair[0]),max(prior[1],pair[1]))
         live.last_mix_level=float(max(maximum))
         if live._last_mask_applied_ns<live._last_mask_update_ns:
             live._last_mask_applied_ns=__import__("time").monotonic_ns()

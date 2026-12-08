@@ -334,17 +334,37 @@ class ProjectFileDropRouter(QObject):
                     view=expanded.project_mixer
                     view.refresh_catalog(force=True)
                     key=str(path.resolve())
-                    if key not in view.sources:
-                        continue
-                    view.selected.add(key)
-                    view.refresh_catalog(force=True)
-                    for index in range(view.file_list.count()):
-                        item=view.file_list.item(index)
-                        if item.data(Qt.UserRole)==key:
-                            item.setCheckState(Qt.Checked)
-                            break
-                    if path.suffix.lower() in MIDI:
-                        view._schedule_midi(key)
+                    # Un archivo de Finder no figura todavía en el catálogo
+                    # del proyecto. Asignarlo directamente al canal usando
+                    # la misma ruta validada de los faders profesionales.
+                    if hasattr(view,"assign_to_channel") and view.channels:
+                        family=view._default_family(path)
+                        if family in view.channels:
+                            channel=family
+                        else:
+                            # Una canción completa no es una pista vocal:
+                            # usar Otros primero y luego canales adicionales.
+                            preferred=["Otros"]+[
+                                c for c in view.channels if c.startswith("CH ")]
+                            channel=next(
+                                (c for c in preferred if c in view.channels
+                                 and view.channels[c].get("source") is None),
+                                None)
+                        if channel is None or not view.assign_to_channel(channel,path):
+                            continue
+                    else:
+                        view.sources[key]=path
+                        if hasattr(view,"manual_sources"):
+                            view.manual_sources[key]=path
+                        view.selected.add(key)
+                        view.refresh_catalog(force=True)
+                        for index in range(view.file_list.count()):
+                            item=view.file_list.item(index)
+                            if item.data(Qt.UserRole)==key:
+                                item.setCheckState(Qt.Checked)
+                                break
+                        if path.suffix.lower() in MIDI:
+                            view._schedule_midi(key)
                 else:
                     return False
                 done+=1

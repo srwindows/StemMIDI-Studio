@@ -8,12 +8,68 @@ import ctypes.util
 import math
 import time
 import heapq
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from PySide6.QtCore import QObject,QTimer,Signal
 import mido
 import numpy as np
 import sounddevice as sd
+from scipy.signal import lfilter as _audio_lfilter
+
+# One spare GM bank per process, shared by all direct audition engines.
+# Native data is constructed on a worker before Play; custom role banks
+# are never returned to the shared cache.
+class _WarmBank:
+    def __init__(self):
+        self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix="StemMIDI-SF2")
+        self.key=None;self.future=None;self.spare=None
+    @staticmethod
+    def dispose(bank):
+        lib,settings,synth,_=bank;lib.delete_fluid_synth(synth);lib.delete_fluid_settings(settings)
+    @staticmethod
+    def create(key):
+        path,rate,*_=key;lib=LiveMidiSynth._api()
+        settings=lib.new_fluid_settings();synth=None
+        if not settings:raise RuntimeError("FluidSynth settings no disponibles")
+        try:
+            lib.fluid_settings_setnum(settings,b"synth.sample-rate",float(rate))
+            lib.fluid_settings_setnum(settings,b"synth.gain",.4)
+            lib.fluid_settings_setint(settings,b"synth.polyphony",256)
+            synth=lib.new_fluid_synth(settings)
+            if not synth:raise RuntimeError("FluidSynth no disponible")
+            sfid=lib.fluid_synth_sfload(synth,str(path).encode("utf-8"),1)
+            if sfid<0:raise RuntimeError("SoundFont no disponible: "+path.name)
+            return lib,settings,synth,sfid
+        except BaseException:
+            if synth:lib.delete_fluid_synth(synth)
+            lib.delete_fluid_settings(settings);raise
+    @staticmethod
+    def key_for(path,rate):
+        path=Path(path).resolve();st=path.stat();return path,rate,st.st_size,st.st_mtime_ns
+    def prepare(self,key):
+        if self.spare is not None or self.future is not None:return
+        self.key=key;self.future=self.pool.submit(self.create,key)
+    def acquire(self,key):
+        if self.key==key:
+            if self.spare is not None:
+                bank=self.spare;self.spare=None;self.key=None;return bank
+            if self.future is not None:
+                future=self.future;self.future=None;self.key=None;return future.result()
+        if self.spare is not None:
+            self.dispose(self.spare);self.spare=None;self.key=None
+        elif self.future is not None and self.future.done():
+            try:self.dispose(self.future.result())
+            except Exception:pass
+            self.future=None;self.key=None
+        return self.create(key)
+    def release(self,key,bank):
+        if self.spare is None and self.future is None:
+            self.key=key;self.spare=bank
+        else:self.dispose(bank)
+
+_WARM_BANK=_WarmBank()
 
 
 class LiveMidiSynth(QObject):
@@ -27,6 +83,9 @@ class LiveMidiSynth(QObject):
         self._settings=None
         self._synth=None
         self._sfid=-1
+        self._role_sfids={}
+        self._loaded_sf2_ids={}
+        self._sf_lock=threading.RLock()
         self._soundfont=None
         self._stream=None
         self._events=[]
@@ -57,9 +116,25 @@ class LiveMidiSynth(QObject):
         self._compressor=(False,-18,3,20,250)
         self._comp_env=0.0
         self._sample_rate=44100
+        # Buffer PCM reutilizable: PortAudio llama unas 94 veces/s a 48 kHz.
+        # Evitar dos asignaciones de memoria por cada callback real.
+        self._pcm_left=np.empty(512,dtype=np.float32)
+        self._pcm_right=np.empty(512,dtype=np.float32)
+        self._output_pair=0
+        self._output_channels=2
         self._tempo=1.0
         self._timeline_ms=0
+        self._bank_key=None
+        import sys
+        if sys.platform=="darwin":
+            try:
+                from soundfont_catalog import system_soundfont
+                path=system_soundfont()
+                if path:_WARM_BANK.prepare(_WARM_BANK.key_for(path,44100))
+            except (OSError,ValueError,RuntimeError):pass
         self._timer=QTimer(self)
+        from PySide6.QtCore import Qt
+        self._timer.setTimerType(Qt.PreciseTimer)
         self._timer.setInterval(12)
         self._timer.timeout.connect(self._tick)
 
@@ -78,7 +153,11 @@ class LiveMidiSynth(QObject):
     @property
     def position_ms(self):
         if self.running and not self._paused:
-            return min(self._duration_ms,int((time.monotonic()-self._anchor)*1000))
+            # Do not clamp: _tick waits until duration+300 ms before
+            # calling stop(). A clamped clock can NEVER reach that point
+            # and leaves the piano roll locked to a perpetually 'running'
+            # MIDI transport.
+            return max(0,int((time.monotonic()-self._anchor)*1000))
         return self._position_ms
 
     @property
@@ -96,9 +175,15 @@ class LiveMidiSynth(QObject):
         if explicit:candidates.append(Path(explicit).expanduser())
         if sys.platform=="darwin":
             from studio_paths import resource_root
+            bundled_frameworks=Path(sys.executable).resolve().parent.parent/"Frameworks"
             candidates.extend((
                 resource_root(__file__)/"vendor/native/lib/libfluidsynth.dylib",
                 Path(__file__).resolve().parent.parent/"native/lib/libfluidsynth.dylib",
+                bundled_frameworks/"libfluidsynth.3.dylib",
+                bundled_frameworks/"vendor/native/lib/libfluidsynth.3.6.2.dylib",
+                # Desarrollo macOS sobre el disco de trabajos: biblioteca
+                # ya distribuida con esta app, sin instalar nada global.
+                Path("/Applications/StemMIDI Studio.app/Contents/Frameworks/libfluidsynth.3.dylib"),
             ))
         library=next((str(p) for p in candidates if p.is_file()),None)
         library=library or ctypes.util.find_library('fluidsynth')
@@ -118,10 +203,20 @@ class LiveMidiSynth(QObject):
         bind('fluid_synth_sfunload',C.c_int,[ptr,C.c_int,C.c_int])
         bind('fluid_synth_program_select',C.c_int,[ptr,C.c_int,C.c_int,C.c_int,C.c_int])
         bind('fluid_synth_program_reset',C.c_int,[ptr])
+        bind('fluid_synth_system_reset',C.c_int,[ptr])
+        bind('fluid_settings_getnum',C.c_int,[ptr,C.c_char_p,C.POINTER(C.c_double)])
         bind('fluid_synth_noteon',C.c_int,[ptr,C.c_int,C.c_int,C.c_int])
         bind('fluid_synth_noteoff',C.c_int,[ptr,C.c_int,C.c_int])
         bind('fluid_synth_cc',C.c_int,[ptr,C.c_int,C.c_int,C.c_int])
         bind('fluid_synth_pitch_bend',C.c_int,[ptr,C.c_int,C.c_int])
+        # The embedded FluidSynth supports MIDI channel AFTERTOUCH and
+        # genuine per-key polyphonic key pressure (polytouch).
+        if hasattr(lib,'fluid_synth_channel_pressure'):
+            bind('fluid_synth_channel_pressure',C.c_int,
+                 [ptr,C.c_int,C.c_int])
+        if hasattr(lib,'fluid_synth_key_pressure'):
+            bind('fluid_synth_key_pressure',C.c_int,
+                 [ptr,C.c_int,C.c_int,C.c_int])
         bind('fluid_synth_all_sounds_off',C.c_int,[ptr,C.c_int])
         bind('fluid_synth_set_gen',C.c_int,[ptr,C.c_int,C.c_int,C.c_float])
         bind('fluid_synth_get_gen',C.c_float,[ptr,C.c_int,C.c_int])
@@ -152,16 +247,76 @@ class LiveMidiSynth(QObject):
         return events,max(seconds,max((x[0] for x in events),default=0))
 
     def _create_synth(self,path):
-        lib=self._api()
-        self._lib=lib
-        self._settings=lib.new_fluid_settings()
-        if not self._settings:raise RuntimeError('FluidSynth: settings no disponibles')
-        lib.fluid_settings_setnum(self._settings,b'synth.sample-rate',float(self._sample_rate))
-        lib.fluid_settings_setnum(self._settings,b'synth.gain',0.4)
-        lib.fluid_settings_setint(self._settings,b'synth.polyphony',256)
-        self._synth=lib.new_fluid_synth(self._settings)
-        if not self._synth:raise RuntimeError('FluidSynth: no se pudo crear el sintetizador')
-        self._load_bank(path)
+        chosen=Path(path).expanduser().resolve()
+        if not chosen.is_file() or chosen.suffix.lower()!='.sf2':
+            raise ValueError('SoundFont SF2 no disponible: '+str(chosen))
+        self._bank_key=_WARM_BANK.key_for(chosen,self._sample_rate)
+        self._lib,self._settings,self._synth,self._sfid=_WARM_BANK.acquire(self._bank_key)
+        self._soundfont=chosen;self._loaded_sf2_ids={chosen:self._sfid}
+        lib=self._lib;s=self._synth
+        # Restore every setting which a preceding custom audition may have
+        # changed. Incoming MIDI CC/program state starts at GM defaults.
+        lib.fluid_synth_system_reset(s)
+        lib.fluid_synth_set_gain(s,C.c_float(.4))
+        lib.fluid_synth_set_polyphony(s,256)
+        lib.fluid_synth_set_interp_method(s,-1,4)
+        lib.fluid_synth_set_reverb_on(s,-1,1);lib.fluid_synth_set_chorus_on(s,-1,1)
+        for name,fn in ((b'synth.reverb.level',lib.fluid_synth_set_reverb_group_level),(b'synth.chorus.level',lib.fluid_synth_set_chorus_group_level)):
+            value=C.c_double()
+            if lib.fluid_settings_getnum(self._settings,name,C.byref(value))==0:fn(s,-1,value.value)
+        for ch in range(16):
+            if ch==9:continue
+            for gen in (34,36,37,38):lib.fluid_synth_set_gen(s,ch,gen,C.c_float(0.))
+
+    def _load_role_banks(self,mapping):
+        """Load independently assigned SF2s into one FluidSynth engine."""
+        self._role_sfids={}
+        if not mapping:return
+        loaded=self._loaded_sf2_ids
+        for channel,source in mapping.items():
+            ch=int(channel)
+            if not 0<=ch<=15:continue
+            file=Path(source).expanduser().resolve()
+            if not file.is_file() or file.suffix.lower()!=".sf2":
+                raise ValueError("SoundFont de pista no disponible: "+str(file))
+            if file not in loaded:
+                sfid=self._lib.fluid_synth_sfload(
+                    self._synth,str(file).encode("utf-8"),0)
+                if sfid<0:raise RuntimeError("Error al cargar SF2: "+file.name)
+                loaded[file]=sfid
+            self._role_sfids[ch]=loaded[file]
+
+    def change_role_voices(self,channels,source,bank,program):
+        """Switch one role without stop(), seek(), or PortAudio stream restart.
+
+        Every channel has a stable loaded SoundFont ID. Other channels and
+        the transport clock are untouched. Re-voice sustained notes only
+        on the affected channels so the choice is audible immediately.
+        """
+        if self._synth is None:return False
+        selected=Path(source).expanduser().resolve()
+        if not selected.is_file() or selected.suffix.lower()!=".sf2":
+            raise ValueError("SF2 no disponible: "+str(selected))
+        with self._sf_lock:
+            sfid=self._loaded_sf2_ids.get(selected)
+            if sfid is None:
+                sfid=self._lib.fluid_synth_sfload(self._synth,
+                    str(selected).encode("utf-8"),0)
+                if sfid<0:raise RuntimeError("No se pudo cargar "+selected.name)
+                self._loaded_sf2_ids[selected]=sfid
+            for channel in sorted(set(map(int,channels))):
+                if not 0<=channel<16:continue
+                self._role_sfids[channel]=sfid
+                held=[(note,velocity) for (ch,_pitch),(note,velocity)
+                      in self._active.items() if ch==channel]
+                if held:self._lib.fluid_synth_all_sounds_off(self._synth,channel)
+                self._lib.fluid_synth_program_select(self._synth,
+                    channel,sfid,int(bank),int(program))
+                self._bank_msb[channel]=0 if bank==128 else int(bank)//128
+                self._bank_lsb[channel]=0 if bank==128 else int(bank)%128
+                for note,velocity in held:
+                    self._lib.fluid_synth_noteon(self._synth,channel,note,velocity)
+            return True
 
     def _load_bank(self,path):
         chosen=Path(path).expanduser().resolve()
@@ -180,24 +335,36 @@ class LiveMidiSynth(QObject):
         if self._synth is None:
             outdata.fill(0)
             return
-        left=np.empty(frames,dtype=np.float32)
-        right=np.empty(frames,dtype=np.float32)
+        if frames>len(self._pcm_left):
+            self._pcm_left=np.empty(frames,dtype=np.float32)
+            self._pcm_right=np.empty(frames,dtype=np.float32)
+        left=self._pcm_left[:frames]
+        right=self._pcm_right[:frames]
         l=C.c_void_p(left.ctypes.data)
         r=C.c_void_p(right.ctypes.data)
-        self._lib.fluid_synth_write_float(self._synth,frames,l,0,1,r,0,1)
+        with self._sf_lock:
+            self._lib.fluid_synth_write_float(self._synth,frames,l,0,1,r,0,1)
         if self._eq_coeffs:
             self._eq_apply(left,right)
         if self._delay_buffer is not None:
             buffer=self._delay_buffer
+            length=len(buffer)
             index=self._delay_offset
-            for pos in range(frames):
-                echo_l,echo_r=buffer[index]
-                dry_l=float(left[pos]);dry_r=float(right[pos])
-                left[pos]=np.clip(dry_l+.30*echo_l,-1.,1.)
-                right[pos]=np.clip(dry_r+.30*echo_r,-1.,1.)
-                buffer[index,0]=dry_l+.25*echo_l
-                buffer[index,1]=dry_r+.25*echo_r
-                index=(index+1)%len(buffer)
+            offset=0
+            # Trocear por cada vuelta del búfer: el eco de un segmento
+            # siempre se lee ANTES de sobrescribirlo. Funciona también
+            # con delays menores que un bloque de PortAudio.
+            while offset<frames:
+                count=min(frames-offset,length-index)
+                echo=buffer[index:index+count].copy()
+                dry=np.column_stack((left[offset:offset+count],
+                                     right[offset:offset+count]))
+                wet=np.clip(dry+.30*echo,-1.,1.)
+                left[offset:offset+count]=wet[:,0]
+                right[offset:offset+count]=wet[:,1]
+                buffer[index:index+count]=dry+.25*echo
+                offset+=count
+                index=(index+count)%length
             self._delay_offset=index
         if self._compressor[0]:
             threshold_db,ratio,attack,release=self._compressor[1:]
@@ -214,8 +381,13 @@ class LiveMidiSynth(QObject):
                     left[i]*=gain
                     right[i]*=gain
             self._comp_env=env
-        outdata[:,0]=left
-        outdata[:,1]=right
+        # FANTOM exposes two independent stereo USB output pairs.
+        # A 4-channel PortAudio stream is mandatory for USB 3/4;
+        # stereo output streams cannot address channels 3 and 4.
+        outdata.fill(0)
+        offset=self._output_pair if outdata.shape[1]>=4 else 0
+        outdata[:,offset]=left
+        outdata[:,offset+1]=right
         self._rms=(float(np.sqrt(np.mean(left*left))),float(np.sqrt(np.mean(right*right))))
         self._peak=(float(np.max(np.abs(left))),float(np.max(np.abs(right))))
 
@@ -249,19 +421,20 @@ class LiveMidiSynth(QObject):
         return (b0/a0,b1/a0,b2/a0,a1/a0,a2/a0)
 
     def _eq_apply(self,left,right):
-        # Never read coefficients and history from two different changes.
+        # Filtro IIR de 2º orden (misma forma directa II transpuesta que
+        # el bucle antiguo) en C con scipy.signal.lfilter. El estado zi
+        # conserva exactamente la historia de cada canal entre bloques.
+        # Recorte de cada banda DESPUÉS de filtrar (igual que antes).
         coeffs,states=self._eq_chain
         for index,coeff in enumerate(coeffs):
             b0,b1,b2,a1,a2=coeff
+            b=(b0,b1,b2);a=(1.0,a1,a2)
             for ch,data in enumerate((left,right)):
-                z1,z2=states[index][ch]
-                for i in range(len(data)):
-                    x=float(data[i])
-                    y=b0*x+z1
-                    z1=b1*x-a1*y+z2
-                    z2=b2*x-a2*y
-                    data[i]=max(-1.0,min(1.0,y))
-                states[index][ch]=(z1,z2)
+                output,zf=_audio_lfilter(b,a,data.astype(np.float64),
+                                          zi=states[index][ch])
+                np.clip(output,-1.0,1.0,out=output)
+                data[:]=output
+                states[index][ch]=(float(zf[0]),float(zf[1]))
 
     def start(self,midi_file,card,original=False):
         self.stop()
@@ -279,13 +452,34 @@ class LiveMidiSynth(QObject):
             self._bank_msb=[0]*16
             self._bank_lsb=[0]*16
             self._sample_rate=44100 if card.rate.currentIndex()==0 else 48000
+            self._output_pair=0 if getattr(card,'output_pair',0)!=2 else 2
+            self._output_channels=2
+            device_index=getattr(card,'output_device',None)
+            if device_index is not None:
+                native=sd.query_devices(device_index)
+                available=int(native.get('max_output_channels',0))
+                if available<2:raise ValueError("Dispositivo sin salida estéreo")
+                # Native FANTOM 48 kHz avoids hidden CoreAudio resampling.
+                native_rate=round(native.get('default_samplerate',48000))
+                if native_rate>0:self._sample_rate=native_rate
+                if available>=4:self._output_channels=4
+                elif self._output_pair==2:
+                    raise ValueError("El dispositivo no tiene canales 3/4")
+            if not __import__('os').environ.get('STEMMIDI_AUDIO_WORKER'):
+                from preview_player import AudioRoute
+                AudioRoute.claim_live(self)
             self._create_synth(card.soundfont or system_soundfont())
+            self._load_role_banks(getattr(card,"channel_soundfonts",{}))
             self.update_settings(force=True)
-            # 'pulse' uses the current PipeWire default sink; does not write MIDI to hardware.
-            from preview_player import AudioRoute
-            AudioRoute.claim_live(self)
-            self._stream=self._factory(samplerate=self._sample_rate,channels=2,
-                                      dtype='float32',blocksize=512,device='pulse',
+            # Pulse es exclusivo de Linux; macOS necesita CoreAudio y
+            # Windows su dispositivo WASAPI/PortAudio. El selector de salida
+            # del Piano Roll puede elegir otro dispositivo sin cambiar el SO.
+            import sys
+            device=(getattr(card,'output_device',None)
+                    if sys.platform in ('darwin','win32') else 'pulse')
+            self._stream=self._factory(samplerate=self._sample_rate,
+                                      channels=self._output_channels,
+                                      dtype='float32',blocksize=512,device=device,
                                       callback=self._audio)
             self._stream.start()
             self._paused=False
@@ -308,7 +502,7 @@ class LiveMidiSynth(QObject):
 
     def _program(self,channel,program,bank):
         self._lib.fluid_synth_program_select(self._synth,int(channel),
-                 self._sfid,int(bank),int(program))
+                 self._role_sfids.get(int(channel),self._sfid),int(bank),int(program))
 
     def update_settings(self,force=False):
         if not self.running and not force:return
@@ -413,6 +607,10 @@ class LiveMidiSynth(QObject):
         heapq.heappush(self._adsr_due,(when,self._serial,ch,value,note))
 
     def _dispatch(self,msg):
+        with self._sf_lock:
+            return self._dispatch_unlocked(msg)
+
+    def _dispatch_unlocked(self,msg):
         ch=getattr(msg,'channel',None)
         if ch is None:return
         if msg.type=='note_on' and msg.velocity>0:
@@ -456,6 +654,11 @@ class LiveMidiSynth(QObject):
         elif msg.type=='pitchwheel':
             if ch in self._channels_to_change() and 'pitch_bend' in dict(self._card.midi_fx):return
             self._lib.fluid_synth_pitch_bend(self._synth,ch,max(0,min(16383,msg.pitch+8192)))
+        elif msg.type=='polytouch' and hasattr(self._lib,'fluid_synth_key_pressure'):
+            self._lib.fluid_synth_key_pressure(
+                self._synth,ch,int(msg.note),int(msg.value))
+        elif msg.type=='aftertouch' and hasattr(self._lib,'fluid_synth_channel_pressure'):
+            self._lib.fluid_synth_channel_pressure(self._synth,ch,int(msg.value))
 
     def _tick(self):
         if not self.running or self._paused:return
@@ -515,21 +718,28 @@ class LiveMidiSynth(QObject):
 
     def stop(self):
         self._timer.stop()
-        from preview_player import AudioRoute
-        AudioRoute.release_live(self)
+        if not __import__('os').environ.get('STEMMIDI_AUDIO_WORKER'):
+            from preview_player import AudioRoute
+            AudioRoute.release_live(self)
         stream=self._stream
         self._stream=None
         if stream is not None:
             try:stream.stop();stream.close()
             except Exception:pass
-        if self._synth:
+        if self._synth and self._settings:
             for ch in range(16):self._lib.fluid_synth_all_sounds_off(self._synth,ch)
-            self._lib.delete_fluid_synth(self._synth)
-            self._synth=None
-        if self._settings:
-            self._lib.delete_fluid_settings(self._settings)
-            self._settings=None
+            bank=(self._lib,self._settings,self._synth,self._sfid)
+            if self._bank_key and self._soundfont==self._bank_key[0] and len(self._loaded_sf2_ids)==1 and not self._role_sfids:
+                self._lib.fluid_synth_system_reset(self._synth)
+                _WARM_BANK.release(self._bank_key,bank)
+            else:_WARM_BANK.dispose(bank)
+            self._synth=None;self._settings=None
+        elif self._settings:
+            self._lib.delete_fluid_settings(self._settings);self._settings=None
+        self._bank_key=None
         self._sfid=-1
+        self._role_sfids={}
+        self._loaded_sf2_ids={}
         self._soundfont=None
         self._position_ms=0
         self._rms=(0.,0.)

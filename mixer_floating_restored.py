@@ -564,7 +564,7 @@ class ProjectMixerTransport(QFrame):
         buttons=QHBoxLayout()
         buttons.setContentsMargins(0,0,0,0)
         buttons.setSpacing(5)
-        self.play=QPushButton("▶ Play",self)
+        self.play=QPushButton("▶ Reproducir",self)
         self.pause=QPushButton("Ⅱ",self)
         self.stop=QPushButton("■",self)
         buttons.addWidget(self.play)
@@ -737,7 +737,7 @@ class ProjectMixerTransport(QFrame):
                 if not self.live.paused else "Pausado")
         elif not self._notice:
             self.status.setText(
-                f"{len(self.view.selected)} seleccionados · pulsa Play"
+                f"{len(self.view.selected)} seleccionados · pulsa Reproducir"
                 if self.view.ready() else
                 "Marca archivos; MIDI seleccionado pendiente de síntesis"
                 if self.view.selected else "Marca los archivos del proyecto para mezclarlos")

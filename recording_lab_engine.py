@@ -132,6 +132,12 @@ def command(source,output,settings):
     if output.suffix.lower()!=".flac":raise ValueError("El resultado de estudio debe ser FLAC.")
     sr,channels=probe_audio(source)
     chain=filter_chain(settings,sr)
+    # FFmpeg 9 loudnorm emite bloques grandes de 192 kHz que exceden
+    # el máximo FLAC por bloque en fuentes estéreo (invalid block size).
+    # Repartirlos en tramas pequeñas, sin añadir silencio ni modificar el
+    # códec, evita el error -22 y mantiene la frecuencia original.
+    if validated(settings)["loudnorm_enabled"]:
+        chain += ",asetnsamples=n=4096:p=0"
     return ["ffmpeg","-hide_banner","-loglevel","error","-nostdin","-nostats",
             "-i",str(source),"-map","0:a:0","-vn","-sn","-dn",
             "-af",chain,"-ar",str(sr),"-ac",str(channels),

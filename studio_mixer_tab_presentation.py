@@ -230,7 +230,8 @@ class MixerTabPresentation(QObject):
             self.bus_fx,self._set_eq16_band,console.rack)
         self._dashboard.hide()
         self._scope_timer = QTimer(console)
-        self._scope_timer.setInterval(180)
+        self._scope_timer.setTimerType(Qt.PreciseTimer)
+        self._scope_timer.setInterval(16)
         self._scope_timer.timeout.connect(self._scope_tick)
         self._bus_modes = QComboBox(console.sidebar)
         self._bus_modes.setObjectName("mixerTabBusCount")
@@ -971,12 +972,21 @@ class MixerTabPresentation(QObject):
     def _scope_tick(self):
         if self.active:
             live=self.console.transport.live if self.console.transport else None
-            if live is None or not live.running or live.paused:
-                self.bus_fx.master_scope.clear()
-                self.bus_fx.source_scope.clear()
-                for cache in self.bus_fx.bus_scope.values():
-                    cache.clear()
-            # El scope master está oculto: no calcular su FFT ni pintarlo.
+            playing=bool(live and live.running and not live.paused)
+            if not playing:
+                # No recalcular FFT 30 veces/s sin señal, ni repintar en bucle.
+                if getattr(self,"_scope_was_playing",False):
+                    self.bus_fx.master_scope.clear()
+                    self.bus_fx.source_scope.clear()
+                    for cache in self.bus_fx.bus_scope.values():
+                        cache.clear()
+                    if self._dashboard.isVisible():
+                        self._dashboard.refresh()
+                    if self._master_scope.isVisible():
+                        self._master_scope.refresh()
+                self._scope_was_playing=False
+                return
+            self._scope_was_playing=True
             if self._master_scope.isVisible():
                 self._master_scope.refresh()
             if self._dashboard.isVisible():
@@ -1388,8 +1398,9 @@ class MixerTabPresentation(QObject):
             self._native_configure(name,settings)
             if isinstance(settings,dict) and "bus" in settings:
                 bus=max(0,min(self.bus_count,int(settings["bus"])))
-                # Native ProConsoleEngine supports only buses 1..16.
-                # This professional tab explicitly also supports 0=NONE.
+                # La consola nativa admite 0..32; al desacoplar seguimos
+                # conservando sus rutas propias sin alterar los 16 buses
+                # de la consola flotante.
                 if bus==0 or bus>16:
                     cfg=dict(instance._channel_controls.get(name,{}))
                     cfg["bus"]=bus

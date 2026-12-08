@@ -48,7 +48,7 @@ class RecordReview(QFrame):
         self.filename.setToolTip("Escucha la última grabación terminada, sin alterar el original.")
         body.addWidget(self.filename)
         bar=QHBoxLayout()
-        self.play=QPushButton("▶ Play",self)
+        self.play=QPushButton("▶ Reproducir",self)
         self.play.setObjectName("takePlay")
         self.play.setToolTip("Reproducir o pausar la última grabación guardada")
         self.play.clicked.connect(self.backend.play_pause)
@@ -171,14 +171,14 @@ class RecordReview(QFrame):
             self.seek.setRange(0,max(1,self.backend._duration_ms))
             self.seek.setValue(self.backend._current_ms)
         if self.backend._play_process is None and not self.backend._qt_active:
-            self.play.setText("▶ Play")
+            self.play.setText("▶ Reproducir")
 
     def seek_to(self):
         self.backend.slider.setValue(self.seek.value())
         self.backend.drag_finish()
 
     def state_changed(self,playing):
-        self.play.setText("Ⅱ Pausa" if playing else "▶ Play")
+        self.play.setText("Ⅱ Pausa" if playing else "▶ Reproducir")
         self.state.setText("Escuchando la última toma" if playing else
                            "Archivo original sin modificar")
 

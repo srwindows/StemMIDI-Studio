@@ -19,6 +19,13 @@ def resource_root(module_file):
     return Path(module_file).resolve().parent
 
 
+def external_music_model(module_file, filename):
+    name=Path(filename)
+    if name.name!=str(filename):
+        raise ValueError("Nombre de modelo inválido")
+    return workspace_root(module_file)/"models"/"music_engine"/name
+
+
 def worker_script(module_file,filename):
     """Scripts auxiliares que se ejecutan mediante Python nativo del sistema.
 
@@ -83,4 +90,8 @@ def workspace_root(module_file):
                (candidate/"main.py").is_file() and \
                (candidate/"tareas_temporales").is_dir():
                 return candidate.resolve()
+    if getattr(sys,"frozen",False) and sys.platform=="darwin":
+        # Los proyectos y pesos IA se descargan a datos del usuario, nunca
+        # dentro del paquete firmado (que podría ser de solo lectura).
+        return Path.home()/"Library"/"Application Support"/"StemMIDI Studio"
     return install_dir

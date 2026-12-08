@@ -41,8 +41,9 @@ PREFERENCES = ROOT / "preferencias_separador.json"
 def diagnostic_directory():
     """Registros persistentes: disco de trabajo externo, respaldo local seguro."""
     candidates=[]
-    if Path("/Volumes/trabajos").is_mount():
-        candidates.append(Path("/Volumes/trabajos/StemMIDI_Studio_Trabajo_Mac/registros_separacion"))
+    forced=os.environ.get("STEMMIDI_DIAGNOSTIC_DIR","").strip()
+    if forced:
+        candidates.append(Path(forced).expanduser())
     candidates.append(ROOT/"registros_separacion")
     candidates.append(Path.home()/"Library/Logs/StemMIDI Studio/separacion")
     for folder in candidates:
@@ -146,6 +147,7 @@ class SeparadorDialog(QDialog):
     def parameter_snapshot(self):
         return {"profile":self.profile.currentText(),
                 "quality":self.quality.currentText(),
+                "device":self.processing_device.currentData(),
                 "format":self.export_fmt.currentText(),
                 "normalization":getattr(self,"norm_setting",.9),
                 "amplification":getattr(self,"amp_setting",0.0),
@@ -157,8 +159,12 @@ class SeparadorDialog(QDialog):
     def apply_parameters(self,data):
         for key,widget in (("profile",self.profile),
                            ("quality",self.quality),("format",self.export_fmt)):
+
             if data.get(key) and widget.findText(data[key])>=0:
                 widget.setCurrentText(data[key])
+        if data.get("device") in ("auto","cpu"):
+            index=self.processing_device.findData(data["device"])
+            if index>=0:self.processing_device.setCurrentIndex(index)
         for key,attr in (("normalization","norm_setting"),
                          ("amplification","amp_setting")):
             if key in data:
@@ -200,6 +206,9 @@ class SeparadorDialog(QDialog):
                     self.quality.setCurrentText(data["quality"])
             if data.get("format") in ENCODERS:
                 self.export_fmt.setCurrentText(data["format"])
+            if data.get("device") in ("auto","cpu"):
+                index=self.processing_device.findData(data["device"])
+                if index>=0:self.processing_device.setCurrentIndex(index)
             self.norm_setting=float(data.get("normalization",0.9))
             self.amp_setting=float(data.get("amplification",0.0))
             self.sample_setting=int(data.get("sample_rate",44100))
@@ -222,6 +231,7 @@ class SeparadorDialog(QDialog):
         prefs = {
             "profile": self.profile.currentText(),
             "quality": self.quality.currentText(),
+            "device": self.processing_device.currentData(),
             "optimized_speed_v1": True,
             "format": self.export_fmt.currentText(),
             "folder": self.dest_edit.text().strip(),
@@ -268,6 +278,10 @@ class SeparadorDialog(QDialog):
                  "format":"FLAC (sin pérdida)"},
             "6 pistas detalladas":{"profile":six,"quality":"Normal (más rápido)",
                  "format":"FLAC (sin pérdida)"},
+            "Guitarras · CPU (stem conjunto)":{
+                "profile":six,"quality":"Normal (más rápido)",
+                "format":"FLAC (sin pérdida)","device":"cpu",
+                "requested_stems":["Guitarra"]},
             "Voces rápidas":{"profile":"2 pistas · RÁPIDO — MDX (voz + instrumental)",
                  "quality":"Normal (más rápido)","format":"WAV (PCM)"},
             "Separar estéreo":{"profile":"2 canales originales — Izquierdo / Derecho (sin IA)",
@@ -311,7 +325,15 @@ class SeparadorDialog(QDialog):
         self.quality = QComboBox()
         self.quality.addItems(("Normal (más rápido)", "Alta (más detalle)", "Máxima (más lenta)"))
         self.quality.setCurrentIndex(0)  # una pasada, menos solapamiento
-        setup.addWidget(self.quality, 2, 1, 1, 2)
+        setup.addWidget(self.quality, 2, 1)
+        # The professional compact layout expects exactly 14 original
+        # grid widgets. Keep its structure unchanged. Users choose
+        # Auto/CPU in the existing "CPU/GPU · IA..." advanced dialog.
+        self.processing_device=QComboBox(self)
+        self.processing_device.setObjectName("separatorProcessingDevice")
+        self.processing_device.addItem("Automático (GPU o CPU)", "auto")
+        self.processing_device.addItem("Solo CPU (sin GPU)", "cpu")
+        self.processing_device.setVisible(False)
 
         setup.addWidget(QLabel("Formato de exportación"), 3, 0)
         self.export_fmt = QComboBox()
@@ -537,6 +559,7 @@ class SeparadorDialog(QDialog):
         self.profile.setEnabled(not enabled)
         self.export_fmt.setEnabled(not enabled)
         self.quality.setEnabled(not enabled)
+        self.processing_device.setEnabled(not enabled)
         self.dest_edit.setEnabled(not enabled)
         available=__import__("separation_pro_controls").stems_for_model(
             MODELS.get(self.profile.currentText()))
@@ -642,6 +665,9 @@ class SeparadorDialog(QDialog):
         self.append_log("Destino: " + str(output))
         self.append_log("Modo: " + label)
         self.append_log("Pistas solicitadas: "+", ".join(requested))
+        self.append_log("Procesador: "+(
+            "Solo CPU (sin GPU)" if self.processing_device.currentData()=="cpu"
+            else "Automático (GPU compatible o CPU)"))
         self.append_log("Parámetros: normalización="+str(getattr(self,"norm_setting",.9))+
                         ", amplificación="+str(getattr(self,"amp_setting",0)))
         self.append_log("Rendimiento: "
@@ -701,6 +727,23 @@ class SeparadorDialog(QDialog):
             self.append_log("Arquitectura: "+family+" · ajustes efectivos: "+" ".join(flags))
             if len(requested)==1:
                 self.jobs[-1].extend(["--single_stem",__import__("separation_pro_controls").SPANISH[requested[0]]])
+            if self.processing_device.currentData()=="cpu":
+                # audio-separator 0.22 selects GPU automatically, and its
+                # CLI does not expose --device. The separate worker forces
+                # CPU before torch and the separator architecture load.
+                from studio_paths import worker_script
+                runner=worker_script(__file__,"separation_device_runner.py")
+                if not runner.is_file():
+                    QMessageBox.warning(
+                        self,"Motor CPU incompleto",
+                        "Falta el trabajador de separación local por CPU.")
+                    return
+                external_unregistered=bool(
+                    external and not external.get('catalog_known'))
+                raw=(self.jobs[-1][3:] if external_unregistered
+                     else self.jobs[-1][1:])
+                backend=("external" if external_unregistered else "builtin")
+                self.jobs[-1]=[str(PYTHON),"-B",str(runner),backend,*raw]
         self.set_busy(True)
         self.progress_label.setText("Separando pistas: preparando modelo…")
         from separation_pro_controls import start_monitor
@@ -729,6 +772,11 @@ class SeparadorDialog(QDialog):
         env.insert("OMP_NUM_THREADS", "8")
         env.insert("MKL_NUM_THREADS", "8")
         env.insert("PYTHONUNBUFFERED", "1")
+        if self.processing_device.currentData()=="cpu":
+            env.insert("CUDA_VISIBLE_DEVICES","-1")
+            env.insert("HIP_VISIBLE_DEVICES","-1")
+            env.insert("ROCR_VISIBLE_DEVICES","-1")
+            env.insert("GPU_DEVICE_ORDINAL","-1")
         proc.setProcessEnvironment(env)
         proc.setProcessChannelMode(QProcess.MergedChannels)
         proc.setWorkingDirectory(str(ROOT))

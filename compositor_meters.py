@@ -95,3 +95,83 @@ class LevelMeter(QWidget):
         draw_stereo(painter,self.rect(),self._ballistics.shown,
                     self._ballistics.held,("L","R"),True)
         painter.end()
+
+class CompactInwardStereoMeter(__import__("PySide6").QtWidgets.QWidget):
+    """One-row counterpart of Results L/R inward VU with held peaks.
+
+    Same 60 dBFS mapping, same left/right orientation and peak memory as
+    Results, but fitted into the already-approved transport height.
+    """
+    def __init__(self,parent=None):
+        super().__init__(parent)
+        self.rms=[0.,0.]
+        self.peak=[0.,0.]
+        self.held=[0.,0.]
+        self.setFixedHeight(45)
+        self.setMinimumWidth(164)
+        self.setSizePolicy(
+            __import__("PySide6").QtWidgets.QSizePolicy.Expanding,
+            __import__("PySide6").QtWidgets.QSizePolicy.Fixed)
+    def reset_peaks(self):
+        self.held=[0.,0.]
+        self.peak=[0.,0.]
+        self.update()
+    def set_levels(self,left,right,peak_l=None,peak_r=None):
+        from results_transport_ui import InwardStereoPeakMeter as R
+        self.rms=[R._safe(left),R._safe(right)]
+        self.peak=[R._safe(left if peak_l is None else peak_l),
+                   R._safe(right if peak_r is None else peak_r)]
+        self.held=[max(self.held[n],self.peak[n]) for n in (0,1)]
+        self.update()
+    def mousePressEvent(self,event):
+        from PySide6.QtCore import Qt
+        if event.button()==Qt.LeftButton:self.reset_peaks()
+        else:super().mousePressEvent(event)
+    def paintEvent(self,event):
+        from PySide6.QtCore import QRectF,Qt,QPointF
+        from PySide6.QtGui import QPainter,QColor,QBrush,QPen,QFont
+        from results_transport_ui import InwardStereoPeakMeter as R
+        p=QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing,True)
+        w,h=self.width(),self.height()
+        p.setPen(QPen(QColor("#2a6687"),1))
+        p.setBrush(QColor("#06192d"))
+        p.drawRoundedRect(QRectF(.5,.5,w-1,h-1),5,5)
+        p.setPen(QColor("#a5d8ed"));p.setFont(QFont("Menlo",7,QFont.DemiBold))
+        p.drawText(QRectF(2,1,w-4,12),Qt.AlignCenter,"VU ESTÉREO · PICO / MÁX.")
+        center=w/2.
+        margin=13.
+        gap=13.
+        cells=17
+        available=max(17.,center-margin-gap/2.)
+        cellgap=1.1
+        cellwidth=max(.8,(available-(cells-1)*cellgap)/cells)
+        for channel in (0,1):
+            amount=R._ratio(max(self.rms[channel],self.peak[channel]))
+            held=R._ratio(self.held[channel])
+            count=min(cells,max(0,__import__("math").ceil(cells*amount)))
+            origin=margin if channel==0 else w-margin-cellwidth
+            direction=1 if channel==0 else -1
+            p.setPen(Qt.NoPen)
+            for cell in range(cells):
+                x=origin+direction*cell*(cellwidth+cellgap)
+                color=("#30deb3" if cell<11 else "#efcf58" if cell<15
+                       else "#ff5878") if cell<count else "#1c394d"
+                p.setBrush(QColor(color))
+                p.drawRoundedRect(QRectF(x,17,cellwidth,12),.9,.9)
+            if held>.001:
+                at=min(cells-1,max(0,__import__("math").ceil(cells*held)-1))
+                xx=origin+direction*at*(cellwidth+cellgap)+cellwidth/2.
+                p.setPen(QPen(QColor("#f2fdff"),2))
+                p.drawLine(QPointF(xx,15),QPointF(xx,31))
+            p.setPen(QColor("#8debe1"));p.setFont(QFont("Menlo",8))
+            p.drawText(QRectF(0 if channel==0 else w-12,16,12,14),
+                       Qt.AlignCenter,"L" if channel==0 else "R")
+            p.setPen(QColor("#b4ddf0"));p.setFont(QFont("Menlo",7))
+            rect=(QRectF(12,31,available,12) if channel==0 else
+                  QRectF(center+gap/2.,31,available,12))
+            p.drawText(rect,Qt.AlignLeft if channel==0 else Qt.AlignRight,
+                       "PICO "+R._db(self.held[channel])+" dBFS")
+        p.setPen(QPen(QColor("#49849b"),1))
+        p.drawLine(QPointF(center,16),QPointF(center,30))
+        p.end()

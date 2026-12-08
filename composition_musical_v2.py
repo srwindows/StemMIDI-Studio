@@ -183,31 +183,55 @@ def make_rhythm(rng,slots,density,style=None,bar_index=0):
         beats.add(others.pop(j));weights.pop(j)
     return sorted(beats)
 
+from functools import lru_cache
+
+
+@lru_cache(maxsize=1)
+def _velocity_phrase_profile():
+    from music_theory_knowledge import phrase_plan
+    return phrase_plan(512,1729,role="melody")
+
+
 def _expressive_shape(tick,tpb,meter):
-    """Arco gradual de frase (8 y 4 compases), continuo entre compases."""
-    bar=bar_length(tpb,meter)
-    position=max(0.,float(tick)/max(1,bar))
-    return (.68*math.sin(2*math.pi*(position/8-.24))+
-            .32*math.sin(2*math.pi*(position/4-.12)))
+    """Arco de frase de longitud irregular, sin onda 8+4 cíclica."""
+    from music_theory_knowledge import phrase_energy
+    position=max(0.,float(tick)/bar_length(tpb,meter))
+    return 2.*phrase_energy(_velocity_phrase_profile(),position)-1.
 
 
-def _expression_cc11(tick,tpb,meter,dynamics):
+def _expression_cc11(tick,tpb,meter,dynamics,phrases=None):
+    from music_theory_knowledge import phrase_energy
     depth=max(0.,min(1.,float(dynamics)/100))
-    return max(1,min(127,round(109+21*depth*
-                               _expressive_shape(tick,tpb,meter))))
+    if phrases is None:
+        energy=(1.+_expressive_shape(tick,tpb,meter))/2.
+    else:
+        energy=phrase_energy(phrases,max(0.,float(tick)/bar_length(tpb,meter)))
+    return max(1,min(127,round(80+29*depth*energy)))
 
 
 def expression_events(rng,tpb,bars,meter,channel,profile,notes,pedal,plan,
-                      pedal_amount=75,dynamics=100):
+                      pedal_amount=75,dynamics=100,program=0,
+                      phrases=None):
     import mido
     bar=bar_length(tpb,meter)
     cc=[]
-    # CC11: una rampa continua, no saltos de volumen por bloques.
-    # 16 muestras por compás (a 120 BPM, ~125 ms en 4/4).
+    from music_theory_knowledge import phrase_plan
+    starts={}
+    for event in notes:
+        pos=int(event.get("start",0))
+        starts[pos]=starts.get(pos,0)+1
+    polyphonic=any(v>=2 for v in starts.values())
+    role="harmony" if polyphonic else "melody"
+    # Cada pista dispone de su propia dramaturgia (frases, clímax,
+    # respiraciones). No copiar 1.025 eventos CC11 idénticos a todos.
+    if phrases is None:
+        phrases=phrase_plan(bars,rng.randrange(2**31)+int(channel)*1009+
+                            int(program)*31,role=role,meter=meter)
+    # 16 muestras por compás, pero SIN reiniciar una plantilla periódica.
     for b in range(bars):
         for i in range(16):
             tick=b*bar+round(i*bar/16)
-            v=_expression_cc11(tick,tpb,meter,dynamics)
+            v=_expression_cc11(tick,tpb,meter,dynamics,phrases)
             cc.append((tick,mido.Message(
                 "control_change",channel=channel,control=11,value=v,time=0)))
         if profile.name in ("Violín","Cuerdas"):
@@ -216,12 +240,16 @@ def expression_events(rng,tpb,bars,meter,channel,profile,notes,pedal,plan,
                 value=max(10,min(74,round(31+14*math.sin(b*.65)))),time=0)))
     cc.append((bars*bar,mido.Message(
         "control_change",channel=channel,control=11,value=127,time=0)))
-    # Pedaleo independiente por registro y por transición armónica. Las
-    # notas graves jamás quedan sostenidas con CC64 al entrar el acorde
-    # siguiente. A diferencia de una nota MIDI, CC64 afecta al canal entero.
-    if pedal and profile.pedal and notes and pedal_amount>0:
-        from composition_pedal import pedal_events
-        cc.extend(pedal_events(notes,plan,bars,tpb,meter,channel,pedal_amount))
+    # Pedal inteligible por INSTRUMENTO GM, no por un grupo heredado.
+    # Antes los programas 16–23 (órganos/acordeón) y 80+ (sintetizadores)
+    # podían usar por error el perfil genérico "Piano" y recibir CC64.
+    # La resonancia solo se propone a pianos compatibles por defecto.
+    # Los bancos de sintetizador/vibráfono requieren prueba previa del SF2.
+    if pedal and notes and pedal_amount>0:
+        from instrument_pedal_knowledge import plan_damper
+        cc.extend(plan_damper(notes,program=int(program),channel=int(channel),
+            bar_chords=plan,beats_per_quarter=int(tpb),meter=meter,
+            intensity=max(0.,min(1.,float(pedal_amount)/100.))))
     return sorted(cc,key=lambda item:(item[0],item[1].control))
 
 def melodic_phrase(tpb,root=0,scale="Mayor",bars=4,density=75,octave=4,
@@ -244,7 +272,9 @@ def melodic_phrase(tpb,root=0,scale="Mayor",bars=4,density=75,octave=4,
     # de reproducción ni en las figuras ya existentes en el MIDI.
     generator_bpm=max(35,min(300,int(generator_bpm)))
     effective_density=max(10,min(100,round(density*generator_bpm/120)))
-    slots=max(16,int(division)*2)
+    compound=(meter[1]==8 and meter[0]>=6 and meter[0]%3==0)
+    slots=(meter[0]*(2 if int(division)>=16 else 1)
+           if compound else max(16,int(division)*2))
     grid=bar/slots
     pcs={(root+n)%12 for n in SCALES[scale]}
     if pitch_bounds is None:
@@ -256,7 +286,21 @@ def melodic_phrase(tpb,root=0,scale="Mayor",bars=4,density=75,octave=4,
         center=max(mel_lo,min(mel_hi,center))
         if mel_hi<mel_lo:raise ValueError("Rango melódico inválido")
     current=center
+    from music_theory_knowledge import (
+        phrase_plan,phrase_energy,melody_should_breathe,
+        align_phrases_to_harmony)
+    phrasing=align_phrases_to_harmony(
+        phrase_plan(bars,rng.randrange(2**30),role="melody",
+                    meter=meter,style=rhythm_style),
+        [fundamental for pcs,fundamental in plan],root)
+    if style is not None and style.get("family") in ("rock8","rock16"):
+        # Rock: preferencia pentatónica; respetar tonalidad seleccionada.
+        relative=(0,2,4,7,9) if scale=="Mayor" else (0,3,5,7,10)
+        pentatonic={(root+x)%12 for x in relative}
+        constrained=pcs & pentatonic
+        if len(constrained)>=3:pcs=constrained
     notes=[]
+    pop_motifs={}
     patterns={}
     contour=[rng.choice((-2,-1,0,1,2)) for _ in range(8)]
     classical_learned=(progression=="Clásica aprendida (OpenScore CC0)")
@@ -266,10 +310,16 @@ def melodic_phrase(tpb,root=0,scale="Mayor",bars=4,density=75,octave=4,
         phrase=b//4;position=b%4
         if phrase not in patterns:
             patterns[phrase]=make_rhythm(rng,slots,effective_density,style,phrase*4)
-        # Para estilos con base rítmica privada, conservar el carácter del motivo
+        # Para estilos con base GM, conservar el carácter del motivo
         # pero dejar que cada compás siga la acentuación real de su patrón.
         rhythm=(make_rhythm(rng,slots,effective_density,style,b)
                 if style is not None else patterns[phrase][:])
+        if style is not None and style.get("family")=="pop":
+            # Un estribillo pop necesita motivo reconocible, no golpes
+            # aleatorios distintos en cada compás.
+            if b in (0,1):pop_motifs[b]=rhythm[:]
+            elif (b%4) in (0,1) and (b%4) in pop_motifs:
+                rhythm=pop_motifs[b%4][:]
         if position==1:
             rhythm=[min(slots-1,i+(i%2)) for i in rhythm]
         elif position==2:
@@ -277,10 +327,22 @@ def melodic_phrase(tpb,root=0,scale="Mayor",bars=4,density=75,octave=4,
         elif position==3:
             rhythm=[i for i in rhythm if i<slots*.72]
         rhythm=sorted(set(rhythm)) or [0]
+        # Respiraciones con función de frase y duración variable, no
+        # silencios prefijados cada 5+3 compases.
+        rhythm=[i for i in rhythm if not melody_should_breathe(
+                phrasing,b+i/slots)]
+        if not rhythm:
+            continue
+        phrase=next(p for p in phrasing if p.start_bar<=b<p.end_bar)
         for k,i in enumerate(rhythm):
-            strong=i in (0,slots//2)
-            cadence=position==3 and k==len(rhythm)-1
+            # En 6/8, 9/8 y 12/8, la acentuación agrupa tres corcheas.
+            beat_group=max(1,round(slots/(meter[0]//3))) if compound else 0
+            strong=(i%beat_group==0 if compound else i in (0,slots//2))
+            cadence=(b==phrase.end_bar-1 and k==len(rhythm)-1)
             candidates=chord if strong or cadence or rng.random()<.75 else pcs
+            if style is not None and style.get("family") in ("rock8","rock16"):
+                pent=pcs & set(candidates)
+                if pent:candidates=pent
             goal=current+contour[(k+position)%len(contour)]*2
             if classical_learned:
                 from composition_learned import sample_interval
@@ -292,6 +354,14 @@ def melodic_phrase(tpb,root=0,scale="Mayor",bars=4,density=75,octave=4,
                 learned_delta=sample_interval(previous_step,rng,rhythm_style)
                 if learned_delta is not None:
                     goal=current+learned_delta
+            if (style is not None and style.get("learned_rhythm")
+                    and not classical_learned and not personal_learned
+                    and rng.random()<.4):
+                # Intervalos del Markov entrenado con MIDI/KAR; la
+                # adaptación al género proviene solo del perfil rítmico.
+                from composition_personal_learned import sample_interval
+                delta=sample_interval(previous_step,rng)
+                if delta is not None:goal=current+delta
             if cadence:goal=center+(fundamental-root)%12
             # El modelo Markov aporta intervalos, pero no puede sacar
             # la melodía del registro de su voz ni forzar deriva de octavas.
@@ -311,10 +381,15 @@ def melodic_phrase(tpb,root=0,scale="Mayor",bars=4,density=75,octave=4,
                 gap*rng.uniform(.6,1.04)*profile.legato)
             if cadence:length=max(length,round(gap*.99))
             end=max(start+1,min((b+1)*bar+round(tpb*.1),start+length))
+            # La nota previa NO invade la pausa de la frase.
+            breath_at=round((phrase.end_bar-phrase.breathing)*bar)
+            if start<breath_at<end:
+                end=max(start+1,breath_at)
             # Velocidad de ataque independiente del volumen CC11 sostenido.
             # El arco de la frase es continuo, no cuatro niveles discretos.
             depth=max(0.,min(1.,dynamics/100))
-            curve=13*depth*_expressive_shape(start,tpb,meter)
+            curve=19*depth*(phrase_energy(phrasing,
+                         start/max(1,bar))-.72)
             attack=(5 if strong else -3 if i%2 else 1)*depth
             from rhythm_style_catalog import groove_velocity
             style_accent=groove_velocity(style,i,slots,b)
@@ -335,7 +410,8 @@ def melodic_phrase(tpb,root=0,scale="Mayor",bars=4,density=75,octave=4,
         from composition_ligatures import link_melody
         notes=link_melody(notes,tpb,100,mono=profile.mono)
     return notes,expression_events(rng,tpb,bars,meter,channel,profile,
-                   notes,pedal,plan,pedal_amount,dynamics),source,profile.name
+                   notes,pedal,plan,pedal_amount,dynamics,
+                   program=program,phrases=phrasing),source,profile.name
 
 def _voicing(pcs,fundamental,low,previous,seventh_pc,
              floor=43,ceiling=84):
@@ -365,7 +441,8 @@ def harmonic_accompaniment(tpb,root=0,scale="Mayor",bars=4,velocity=84,
                            seventh=False,inversion=0,octave=3,meter=(4,4),
                            pedal=False,pedal_amount=75,dynamics=100,
                            return_events=False,rhythm_style=None,
-                           generator_bpm=120,ligatures=False,pitch_bounds=None):
+                           generator_bpm=120,ligatures=False,pitch_bounds=None,
+                           fifths=False):
     from composition_adaptive import profile_for_program
     rng=random.Random(seed)
     profile=profile_for_program(program,instrument)
@@ -393,6 +470,9 @@ def harmonic_accompaniment(tpb,root=0,scale="Mayor",bars=4,velocity=84,
         floor=(profile.lo if profile.name=="Bajo"
                else max(43,profile.lo-5))
         ceiling=min(profile.hi,84)
+    from music_theory_knowledge import phrase_plan,phrase_energy
+    phrasing=phrase_plan(bars,rng.randrange(2**30),role="harmony",
+                         meter=meter)
     notes=[];previous=None
     for b,(pcs,fundamental) in enumerate(plan):
         seventh_pc=None
@@ -406,13 +486,32 @@ def harmonic_accompaniment(tpb,root=0,scale="Mayor",bars=4,velocity=84,
                 seventh_pc=(root+degrees[(degree+6)%len(degrees)])%12
         voice=_voicing(pcs,fundamental,low,previous,
                        seventh_pc,floor,ceiling)
+        if fifths:
+            # Requested power chord: root and perfect fifth, no third.
+            anchors=[p for p in range(floor,ceiling-6)
+                     if p%12==fundamental]
+            if anchors:
+                target=min(voice) if voice else low
+                anchor=min(anchors,key=lambda p:abs(p-target))
+                voice=[anchor,anchor+7]
+        if (not fifths and style is not None
+                and style.get("family") in ("rock8","rock16")
+                and profile.name.startswith("Guitarra")):
+            # Quintas/power chords para riffs de guitarra rock; no
+            # reutilizar la misma tríada y articulación del pop.
+            roots=[pitch for pitch in range(floor,ceiling+1)
+                   if pitch%12==fundamental and pitch+7<=ceiling]
+            if roots:
+                anchor=min(roots,key=lambda pitch:abs(pitch-low))
+                voice=[anchor,anchor+7]
+                if anchor+12<=ceiling:voice.append(anchor+12)
         for _ in range(int(inversion)):
             if voice:voice=sorted(voice[1:]+[min(84,voice[0]+12)])
         previous=voice[:]
         if not voice:continue
         base=b*bar
         depth=max(0.,min(1.,dynamics/100))
-        curve=12*depth*_expressive_shape(base,tpb,meter)
+        curve=17*depth*(phrase_energy(phrasing,b)-.72)
         if arpeggiate:
             order=list(range(len(voice)))
             # Vaivén musical: arpegio ascendente y descendente,
@@ -479,6 +578,7 @@ def harmonic_accompaniment(tpb,root=0,scale="Mayor",bars=4,velocity=84,
         notes,_=tie_generated_chords(notes,tpb,meter)
     if return_events:
         events=expression_events(rng,tpb,bars,meter,channel,profile,
-                                 notes,pedal,plan,pedal_amount,dynamics)
+                                 notes,pedal,plan,pedal_amount,dynamics,
+                                 program=program,phrases=phrasing)
         return notes,events,source,profile.name
     return notes,source,profile.name

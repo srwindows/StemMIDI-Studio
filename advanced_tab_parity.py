@@ -131,6 +131,15 @@ class SharedAdvancedTab:
             self.scroll.hide()
             self.toggle.setText('Mostrar opciones adicionales ▾')
             caption.setText('02 · SELECCIÓN COMPLEMENTARIA Y LÍNEA TEMPORAL')
+        if kind=='results':
+            # Siempre visible; una columna independiente deja al módulo 01
+            # ocupar toda la altura a la derecha sin tapar preescucha.
+            self.toggle.hide()
+            self.content_layout.setContentsMargins(0,0,0,0)
+            self.scroll.setMinimumHeight(130)
+            self.scroll.setMaximumHeight(180)
+            self.scroll.show()
+            self.host.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Fixed)
         expanded.parity_bridge=self
         if kind=='results':
             self._attach_results_callbacks()
@@ -366,7 +375,8 @@ def install(main):
         ('piano',h.piano_card,main.workbench.piano,main.workbench.piano.content_page,2,500),
         ('vocal',h.vocal_card,main.vocal_module,
          main.vocal_module.content_scroll.widget(),2,630),
-        ('results',h.result_card,main.results_tab,main.results_tab,2,160),
+        ('results',h.result_card,main.results_tab,
+         main.results_tab._results_left_panel,0,180),
     )
     bridges={}
     for kind,card,tab,container,position,height in specs:

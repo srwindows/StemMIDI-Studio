@@ -1,13 +1,13 @@
-"""Grounded drum-style catalog and GM General MIDI aggregate profile registry.
+"""Grounded drum-style catalog and sintetizador MIDI externo aggregate profile registry.
 
-Only titles supported by filename evidence from the already trained 944
-GM drum MIDI profiles are promoted to *substyles*. A substyle selects from
+Only titles supported by filename evidence in the retrained GM MIDI
+profiles are promoted to *substyles*. A substyle selects from
 its subset of trained source *statistics*, not from source MIDI notes.
 Unknown/undecipherable filenames remain in Otros patrones.
 
-General MIDI options use an existing local aggregate of 56 distinct files in 13
+FANTOM options use an existing local aggregate of 56 distinct files in 13
 families (59 originals are currently not accessible). Never claim 59
-separately learned styles or distribute the original General MIDI MIDI.
+separately learned styles or distribute the original FANTOM MIDI.
 """
 from __future__ import annotations
 import re
@@ -55,7 +55,7 @@ GM = {
     "Rock": ("rock", "Rock"),
     "Techno": ("techno", "Techno / Trance"),
 }
-GM_PREFIX="General MIDI · "
+GM_PREFIX="FANTOM · "
 
 def genre_substyles(model):
     """Return substyle entries only if at least one file is truly classified."""
@@ -84,7 +84,7 @@ def base_family(style):
         current=nxt
     return current
 
-def is_gm_aggregate(style):
+def is_roland_aggregate(style):
     return isinstance(style,str) and (
         style.startswith(GM_PREFIX) and
         style[len(GM_PREFIX):] in GM)
@@ -102,16 +102,16 @@ def role_for(style):
             }[found[0]]
     return None
 
-def gm_key(style):
+def roland_key(style):
     if isinstance(style,str) and style.startswith(GM_PREFIX):
         info=GM.get(style[len(GM_PREFIX):])
         if info:return info[0]
     return None
 
-def style_options(model,gm_genres=None):
+def style_options(model,roland_genres=None):
     counts=model.get("training",{}).get("style_counts",{})
     preferred=(
-        "Rock","Pop","Blues","Funk","Hip-Hop","Rap","House",
+        "Rock","Pop","Balada","Blues","Funk","Hip-Hop","Rap","House",
         "Dance","Jazz","Jazz Swing","Bossa Nova","Salsa",
         "Rumba","Reggae","Country","Percusión latina")
     genres=sorted((name for name,count in counts.items()
@@ -121,15 +121,24 @@ def style_options(model,gm_genres=None):
                                    name.casefold()))
     sub=genre_substyles(model)
     extras=sorted(sub,key=str.casefold)
-    gm_profiles=[GM_PREFIX+name for name,(key,_) in GM.items()
-            if key in (gm_genres or {})]
-    return (["General (aprendido)"]+genres+extras+sorted(gm_profiles,key=str.casefold)
+    roland=[GM_PREFIX+name for name,(key,_) in GM.items()
+            if key in (roland_genres or {})]
+    # Verified substyle Balada has to be prominent, not lost near the bottom.
+    priority=("Balada","Hard Rock","Heavy Metal","R&B","Soul")
+    extras=sorted((title for title in sub if title!="Balada"),
+                  key=lambda n:(n not in priority,
+                                priority.index(n) if n in priority else 99,
+                                n.casefold()))
+    if "Balada" in sub and "Balada" not in genres:
+        pos=genres.index("Pop")+1 if "Pop" in genres else 0
+        genres.insert(pos,"Balada")
+    return (["General (aprendido)"]+genres+extras+sorted(roland,key=str.casefold)
             +(["Otros patrones"] if counts.get("Otros patrones",0) else []))
 
 def pattern_options(model,style):
-    if is_gm_aggregate(style):
+    if is_roland_aggregate(style):
         # These are aggregate priors from 56 GM sources, not source MIDI
-        # files. Do not mislabel the other 944 files as General MIDI patterns.
+        # files. Do not mislabel the other 944 files as FANTOM patterns.
         return []
     family=base_family(style)
     profiles=model.get("profiles",{})

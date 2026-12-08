@@ -80,9 +80,8 @@ def recording_directory(project):
     forced=os.environ.get("STEMMIDI_RECORDING_FALLBACK","").strip()
     if forced:
         roots.append(Path(forced).expanduser())
-    external=Path("/Volumes/trabajos")
-    if external.is_dir() and os.path.ismount(str(external)):
-        roots.append(external/"StemMIDI_Studio_Trabajo_Mac"/"Grabaciones_recuperadas")
+    from studio_paths import workspace_root
+    roots.append(workspace_root(__file__)/"Grabaciones recuperadas")
     roots.append(Path.home()/"Music"/"StemMIDI Studio"/"Grabaciones recuperadas")
     for root in roots:
         target=root/key
@@ -90,7 +89,7 @@ def recording_directory(project):
             return target,True
     raise OSError("El proyecto está en un disco de solo lectura y no existe "
                   "una carpeta alternativa con permiso de escritura. "
-                  "Conecta el disco trabajos o elige un proyecto escribible.")
+                  "Elige un proyecto escribible o una ubicación alternativa.")
 
 def activate_directory(main,path,project_id,name):
     path=Path(path).resolve()
@@ -134,6 +133,7 @@ def create_named_project(main,name,base,format_name,rate,show_errors=True,inheri
     base=safe_project_root(base)
     component=project_folder_name(text)
     dest=normalize_location(base,text,component)
+    root_preexisted=dest.exists()
     # Un proyecto llamado «mío» elegido en una carpeta vacía «mio»
     # no debe crear «mio/mio». Si la ruta contiene cualquier otro dato,
     # nunca se toma ni se sobrescribe silenciosamente.
@@ -183,7 +183,9 @@ def create_named_project(main,name,base,format_name,rate,show_errors=True,inheri
         main.setWindowTitle("StemMIDI Studio · "+text)
         persist(main)
         from project_transaction import begin
-        begin(main)
+        # La creación inicial no equivale a Guardar: si sale sin guardar,
+        # eliminar también el manifiesto y todos los trabajos de esta sesión.
+        begin(main,new_project=True,created_root=not root_preexisted)
         main.tabs.setCurrentWidget(main.studio_home)
         main.studio_home.refresh(force=True)
         return True
@@ -304,18 +306,6 @@ def new_project_dialog(main,default_name="",inherit_settings=False):
         try:
             # El diálogo no cierra el proyecto anterior hasta que el usuario
             # confirma nombre y destino. Guardar sigue siendo una decisión suya.
-            if inherit_settings and getattr(main,"project_dir",None):
-                answer=QMessageBox.question(dialog,"Cerrar proyecto anterior",
-                    "¿Guardar los cambios del proyecto actual antes de crear el nuevo?\n\n"
-                    "Sí: guardar y continuar.\n"
-                    "No: continuar sin modificar el manifiesto anterior.\n"
-                    "Cancelar: mantener abierto el proyecto actual.",
-                    QMessageBox.Yes|QMessageBox.No|QMessageBox.Cancel,
-                    QMessageBox.Yes)
-                if answer==QMessageBox.Cancel:return
-                if answer==QMessageBox.Yes:
-                    from studio_shell import save_project
-                    if not save_project(main,show_confirmation=False):return
             result=create_named_project(main,name.text(),base.text(),
                     format_combo.currentText(),rate_combo.currentData(),
                     inherit_settings=inherit_settings)
@@ -398,8 +388,24 @@ def repeat_project(main,confirm=True):
         if response!=QMessageBox.Yes:return False
     # Prohibido destruir carpetas definitivas: repetir sólo restaura
     # el punto de guardado actual y reabre su estado de interfaz.
-    from project_transaction import discard
+    from project_transaction import discard,begin
     from studio_shell import open_project
+    tx=getattr(main,"_project_transaction",None)
+    if tx is not None and tx.get("new_project"):
+        # Repetir no es Cerrar sin guardar: no debe borrar la carpeta y
+        # después intentar reabrir un manifiesto que ya no existe.
+        from project_checkpoint import reset_new_project
+        initial_created=bool(tx.get("created_root"))
+        reset_new_project(main)
+        try:
+            opened=bool(open_project(main,str(expected)))
+        finally:
+            # Conservar la condición de NO CONFIRMADO. Si el usuario sale
+            # sin guardar, debe descartarse la sesión nueva completa.
+            if (project.is_dir() and expected.is_file() and
+                    Path(main.project_dir).resolve()==project.resolve()):
+                begin(main,new_project=True,created_root=initial_created)
+        return opened
     discard(main)
     return bool(open_project(main,str(expected)))
 
@@ -428,6 +434,17 @@ def persist(main,auto=False):
     data["source_recording"]=str(main.last_file) if main.last_file else ""
     atomic_json(path,data)
     main.project_path=Path(path)
+    if (getattr(main,"project_dir",None) and
+            Path(path).parent.resolve()==Path(main.project_dir).resolve()):
+        # Crear el archivo que se abre por doble clic, con imagen REAL
+        # del proyecto guardado. El JSON histórico sigue intacto.
+        from project_document import create_document
+        create_document(path)
+    if auto and getattr(main,"project_dir",None):
+        from project_transaction import begin
+        begin(main)
+        guard=getattr(main,"_preference_session_guard",None)
+        if guard is not None:guard.confirm_saved()
     return path
 
 def register_recording(main,path):
@@ -595,8 +612,14 @@ def clear_session(main):
     return True
 
 def startup(main):
-    """Se muestra después de que Qt haya construido todos los módulos."""
+    """Bienvenida solo si Finder no ha solicitado un proyecto."""
+    from PySide6.QtWidgets import QApplication
+    app=QApplication.instance()
+    if (getattr(app,"_incoming_projects",None) or
+            getattr(app,"_opened_document",False)):
+        return
     box=QDialog(main)
+    main._project_welcome_dialog=box
     box.setWindowTitle("StemMIDI Studio · Iniciar proyecto")
     box.setModal(True)
     box.setMinimumSize(490,275)
@@ -628,7 +651,11 @@ def startup(main):
     a.clicked.connect(choose_blank)
     b.clicked.connect(choose_open)
     cancel.clicked.connect(box.reject)
-    if box.exec()!=QDialog.Accepted:
+    selected=box.exec()
+    main._project_welcome_dialog=None
+    if getattr(box,"_cancelled_by_document",False):
+        return
+    if selected!=QDialog.Accepted:
         main.close()
         return
     if state["choice"]=="blank":
@@ -643,7 +670,7 @@ def startup(main):
         from file_dialogs import get_open_file_name
         source,_=get_open_file_name(main,"Abrir proyecto StemMIDI",
                 str(PROJECTS if PROJECTS.exists() else ROOT),
-                "Proyecto StemMIDI (*.stemstudio.json *.json)")
+                "Proyecto StemMIDI (*.stemmidi *.stemstudio.json)")
         if source:
             from studio_shell import open_project
             open_project(main,path=source)

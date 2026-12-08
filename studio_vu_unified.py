@@ -41,7 +41,7 @@ def from_percent(percent):
 class Ballistics:
     """La misma respuesta del Monitor original: lectura actual sin retardo.
 
-    No suaviza, no inventa señal y no modifica el audio. Conserva por
+    La barra muestra el pico de cada bloque, no el RMS. Conserva por
     compatibilidad la información física RMS y pico si está disponible.
     """
     def __init__(self, channels=2):
@@ -61,7 +61,7 @@ class Ballistics:
             peak = value(peaks)
             self.raw_rms[i] = level
             self.raw_peak[i] = peak
-            self.shown[i] = level
+            self.shown[i] = max(level, peak)
             self.held[i] = peak
 
 def _colour(index, lit):
@@ -168,7 +168,7 @@ class UnifiedStereoMeter(QWidget):
         self.setMinimumHeight(height)
         if width is not None: self.setMinimumWidth(width)
         self.setToolTip("VU del Monitor / Grabación original · 24 bloques, "
-                        "verde/amarillo/rojo · −60 a 0 dBFS.")
+                        "verde/amarillo/rojo · pico PCM −60 a 0 dBFS.")
     def set_levels(self,l,r,lp,rp):
         self._ballistics.feed((l,r),(lp,rp))
         self.rms=list(self._ballistics.raw_rms)

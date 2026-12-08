@@ -107,7 +107,7 @@ class SharedProfessionalDock(QWidget):
             if getattr(self.view,"is_pro_console",False):
                 from studio_pro_console import ProConsoleTransport
                 self.transport=ProConsoleTransport(self.view,self.content)
-                self.transport.setFixedHeight(37)
+                self.transport.setFixedHeight(67)
                 top.hide()
                 root.setContentsMargins(1,1,1,1)
                 root.setSpacing(1)

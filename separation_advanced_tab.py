@@ -100,6 +100,19 @@ def install(main):
     rate.setToolTip("Frecuencia de salida de los stems IA, vinculada al motor real")
     advanced.body.addLayout(_line(advanced,"Frecuencia (Hz)",rate))
 
+    # A real, persistent processor option in the SAME advanced panel.
+    # Original compact grid remains unchanged (no new scroll or overlap).
+    processor=sep.processing_device
+    processor.setParent(advanced)
+    processor.setToolTip(
+        "Automático: GPU compatible o CPU como alternativa. "
+        "Solo CPU: ningún cálculo NVIDIA/CUDA/MPS requerido. "
+        "Permite extraer guitarra con Demucs 6 stems sin GPU dedicada.")
+    advanced.body.addLayout(_line(advanced,"Procesador IA",processor))
+    processor.show()
+    processor.currentIndexChanged.connect(
+        lambda *_:sep.save_preferences() if not sep.busy else None)
+
     listen=QComboBox(advanced)
     orig=sep.source_preview.channel_mode
     for i in range(orig.count()):
@@ -273,7 +286,7 @@ def install(main):
             if path:
                 button.setText(expanded.voice_results[i].text())
                 button.setToolTip(str(path))
-        for widget in (rate,norm,amp,listen):
+        for widget in (rate,norm,amp,listen,processor):
             widget.setEnabled(not sep.busy)
         norm_slider.setEnabled(not sep.busy)
         amp_slider.setEnabled(not sep.busy)
@@ -310,13 +323,15 @@ def install(main):
     button=sep.stem_parameters_btn
     try:button.clicked.disconnect()
     except RuntimeError:pass
-    button.setText("Avanzado · IA y voces ↓")
-    button.setToolTip("Abrir los controles de IA y voces en esta misma pestaña.")
+    button.setText("CPU/GPU · IA y voces ↓")
+    button.setToolTip("Abrir el selector Solo CPU / Automático y "
+                      "todos los parámetros de IA y voces.")
     button.clicked.connect(lambda:
         sep._compact_scroller.ensureWidgetVisible(holder,14,20))
 
     sep._advanced_controls={"holder":holder,"settings":advanced,"voice":vocal,
-                            "norm":norm,"amp":amp,"rate":rate,"listen":listen,
+                            "norm":norm,"amp":amp,"rate":rate,"processor":processor,
+                            "listen":listen,
                             "mode":mode,"detail":detail,"format":fmt,"boost":boost,
                             "autoplay":auto,"install":install_button,
                             "start":start,"stop":stop,"status":status,

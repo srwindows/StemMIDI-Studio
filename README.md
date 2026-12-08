@@ -1,80 +1,32 @@
 # StemMIDI Studio
 
-**Version 1.1.0 — Debian 13 — distribucion del codigo fuente**
+**Versión 2.1.467 — macOS Intel (V483)**
 
-Estudio modular de grabacion y produccion de audio y MIDI. Incluye Monitor,
-grabacion, separacion de stems con modelos opcionales, audio a MIDI, bateria,
-Mezclador, Resultados, Piano Roll, Compositor multipista, afinacion vocal y
-conversion MIDI a audio con bancos SoundFont.
+Estudio modular de grabación, producción de audio y MIDI, mezcla y composición musical.
 
-## Que incluye esta version
+[**Descargar StemMIDI Studio 2.1.467 para macOS Intel**](https://github.com/srwindows/StemMIDI-Studio/releases/tag/v2.1.467)
 
-- Inicio con 12 tarjetas en tres filas de cuatro, intercambio de posiciones,
-  ventanas flotantes y controles sincronizados con las pestanas profesionales.
-- Monitor/Grabacion: ecualizacion, ganancia, balance, presets, vúmetros,
-  osciloscopio y espectro **sobre el mismo PCM procesado**.
-- Escucha procesada opcional y salida elegible, con proteccion contra la
-  realimentacion cuando se captura el monitor de la misma salida.
-- Resultados con vista compacta y envio de archivos por copia a otros
-  modulos compatibles. El original no se elimina al arrastrar.
-- Piano Roll y Compositor con edicion y herramientas musicales avanzadas.
-- Motor estadistico de composicion multinstrumental y modelo CC0 opcional.
+![Pantalla principal](https://github.com/srwindows/StemMIDI-Studio/releases/download/v2.1.467/01-inicio.png)
 
-Las tareas y modelos de IA avanzados pueden requerir dependencias y
-recursos externos que **no estan incluidos** en esta distribucion.
+![Galería de módulos](https://github.com/srwindows/StemMIDI-Studio/releases/download/v2.1.467/galeria-15-capturas.png)
 
-## Instalar y ejecutar
+## Funciones
 
-Ver [guia Debian 13](docs/INSTALACION_DEBIAN.md).
-Se necesita Python, PySide6, FFmpeg/FFplay, PipeWire/PulseAudio y bibliotecas
-de audio compatibles. Algunos modulos requieren SoundFonts o modelos
-opcionales adicionales.
+- Inicio modular, monitor y grabador de sonido, separación de audio y desglose de batería.
+- Audio a MIDI, MIDI a audio mediante SoundFonts y afinación vocal.
+- Mezclador, Piano Roll y editor MIDI multipista.
+- Compositor y Director Musical IA local, con motores separados y opciones de revisión musical.
 
-**Windows y macOS no se presentan como sistemas validados.**
-Esta version se comprobo en Debian 13 con tests automatizados y validacion de
-ventanas. La latencia y escucha final en hardware fisico deben verificarse
-en cada instalacion.
+## Instalación
 
-## Modelo entrenado compartido
+Disponible para macOS 14 o superior, Intel x86_64. Descarga la aplicación desde el lanzamiento oficial y consulta sus instrucciones. La distribución lleva firma ad hoc y no está notarizada; no desactives Gatekeeper. El asistente comprueba los motores y descarga los paquetes necesarios.
 
-Incluimos el modelo agregado de 42 perfiles:
-[modelo multinstrumental](modelos_publicos/multinstrumental_markov_v1.json).
-Son conteos y probabilidades de intervalos y transiciones de acordes;
-**no son archivos MIDI, audio, letras ni canciones**. Hay un segundo
-modelo opcional de aprendizaje sobre datos declarados CC0, en
-composition_learned_model.json.
+Windows todavía está en desarrollo; no se presenta como una compilación validada.
 
-**No se distribuyen** los mas de 20.000 ficheros MIDI/KAR particulares
-usados para el aprendizaje, ni ninguna de las 59 bases ritmicas General MIDI.
-Tampoco grabaciones, proyectos ni configuraciones personales.
+## Código fuente
 
-Ver la [ficha tecnica y procedencia del modelo](docs/MODELO_MUSICAL.md).
+El código del repositorio se sincroniza con la interfaz y los módulos compilados de la versión 2.1.467 (V483). Consulta [fuentes y construcción](docs/FUENTES_V483.md) y el [manifiesto de fuentes](build_sources/MANIFEST-FUENTE-V483.json). Los paquetes de ejecución y los modelos se distribuyen por separado en el lanzamiento. No se han añadido corpus de entrenamiento, música original de terceros ni datos personales.
 
-## Colaborar
+## Licencia
 
-Consulta [CONTRIBUTING.md](CONTRIBUTING.md). Se aceptan informes de errores,
-pruebas, documentacion y mejoras que no incorporen contenido protegido ni
-datos privados. Los parametros de las ventanas de Inicio, pestañas y motores
-de procesamiento deben permanecer sincronizados.
-
-## Licencia y derechos
-
-El codigo original y el modelo multinstrumental agregado se distribuyen con
-la licencia actual [PolyForm Noncommercial 1.0.0](LICENSE). Esto **no es
-software open source OSI**, y restringe el uso comercial. Las aportaciones
-de terceros, los modelos externos y los datos CC0 mantienen sus condiciones
-propias. Si se decide pasar a MIT/GPL, sera una decision de licencia separada.
-
-No se conceden derechos sobre las canciones ni los ritmos General MIDI originales
-que no forman parte de esta distribucion.
-
-## Notas de seguridad
-
-- Activa manualmente Escucha procesada. Para micrófonos abiertos, utiliza
-  auriculares y evita acoples.
-- Vigila el nivel CLIP para no saturar la entrada.
-- Los resultados de generacion musical necesitan revision antes de publicarse
-  para no reproducir obras ajenas reconocibles.
-
-Este repositorio distribuye el **codigo fuente de la version 1.1.0**. No incluye actualmente
-una compilacion Windows .exe ni un instalador macOS .dmg verificados.
+El código propio se distribuye bajo [PolyForm Noncommercial 1.0.0](LICENSE); no es una licencia de código abierto aprobada por la OSI. Los componentes de terceros conservan sus propias licencias. StemMIDI Studio utiliza [FluidSynth 2.6.2](https://github.com/FluidSynth/fluidsynth), bajo LGPL 2.1. Las fuentes correspondientes, los avisos y las licencias de terceros se ofrecen en el lanzamiento. Consulta también [CONTRIBUTING.md](CONTRIBUTING.md) y la documentación de procedencia de los modelos anteriores en [docs/MODELO_MUSICAL.md](docs/MODELO_MUSICAL.md).

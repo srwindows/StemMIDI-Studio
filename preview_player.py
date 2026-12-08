@@ -22,7 +22,7 @@ from PySide6.QtCore import QProcess, QProcessEnvironment, Qt, QUrl, QTimer, Sign
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer, QMediaDevices
 from PySide6.QtWidgets import (
     QComboBox, QDialog, QFormLayout, QFrame, QHBoxLayout, QLabel,
-    QPushButton, QSlider, QVBoxLayout, QWidget,
+    QPushButton, QSlider, QVBoxLayout, QWidget, QApplication,
 )
 
 from audio_import import probe_audio, describe_audio, normalize_command
@@ -37,7 +37,7 @@ OUTPUT_PREFS = ROOT / "salida_audio_preview.json"
 class AudioRoute:
     """Destino de audio común a todas las escuchas, sin modificar PipeWire.
 
-    Si Debian apunta por defecto a un dispositivo multicanal (como GM
+    Si Debian apunta por defecto a un dispositivo multicanal (como FANTOM
     Pro de cuatro canales), se prefiere una salida estéreo analógica
     disponible para la reproducción. La elección se puede cambiar en GUI.
     """
@@ -79,6 +79,48 @@ class AudioRoute:
         return cls._active_player() if cls._active_player else None
     selected_id = None
     before_preview = None
+    SYSTEM_ID = "__system_default__"
+    _device_watch = None
+    _media_devices = None
+    _route_state = None
+
+    @classmethod
+    def selector_id(cls):
+        return cls.SYSTEM_ID if sys.platform=="darwin" and cls.selected_id is None else cls.current_id()
+
+    @classmethod
+    def populate(cls,control):
+        blocked=control.blockSignals(True)
+        control.clear()
+        if sys.platform=="darwin":
+            default=QMediaDevices.defaultAudioOutput()
+            control.addItem("Sistema · "+(default.description() or "Predeterminada"),cls.SYSTEM_ID)
+        for device in cls.devices():
+            control.addItem(device.description(),cls._id(device))
+        index=control.findData(cls.selector_id())
+        if index>=0:control.setCurrentIndex(index)
+        control.blockSignals(blocked)
+
+    @classmethod
+    def watch(cls):
+        if sys.platform!="darwin" or cls._device_watch is not None:return
+        cls._media_devices=QMediaDevices()
+        cls._media_devices.audioOutputsChanged.connect(cls.sync_system)
+        cls._device_watch=True
+
+    @classmethod
+    def sync_system(cls):
+        if sys.platform!="darwin":return
+        devices=cls.devices()
+        state=(cls.current_id(),cls.selector_id(),cls._id(QMediaDevices.defaultAudioOutput()),tuple((cls._id(d),d.description()) for d in devices))
+        if state==cls._route_state:return
+        cls._route_state=state
+        for control in list(cls.controls):
+            try:cls.populate(control)
+            except RuntimeError:pass
+        for player in list(cls.players):
+            try:player.refresh_output_devices()
+            except RuntimeError:pass
 
     @staticmethod
     def _id(device):
@@ -97,7 +139,7 @@ class AudioRoute:
         if not devices:
             return None
         preferred=QMediaDevices.defaultAudioOutput()
-        if cls._id(preferred) and preferred.preferredFormat().channelCount() in (1,2):
+        if cls._id(preferred) and (sys.platform=="darwin" or preferred.preferredFormat().channelCount() in (1,2)):
             return cls._id(preferred)
         stereo=[d for d in devices if d.preferredFormat().channelCount()==2]
         analog=[d for d in stereo if "analog" in cls._id(d).lower()
@@ -109,6 +151,9 @@ class AudioRoute:
         available={cls._id(device) for device in cls.devices()}
         if cls.selected_id in available:
             return cls.selected_id
+        if sys.platform=="darwin":
+            cls.selected_id=None
+            return cls.recommended_id()
         try:
             obj=json.loads(OUTPUT_PREFS.read_text(encoding="utf-8"))
             saved=obj.get("device_id")
@@ -123,10 +168,16 @@ class AudioRoute:
     @classmethod
     def choose(cls,ident,persist=True):
         options={cls._id(device):device for device in cls.devices()}
+        if sys.platform=="darwin":
+            if ident==cls.SYSTEM_ID:
+                cls.selected_id=None
+                ident=cls.recommended_id()
+            elif ident in options and persist:
+                cls.selected_id=ident
         if ident not in options:
             return False
-        cls.selected_id=ident
-        if persist:
+        if sys.platform!="darwin":cls.selected_id=ident
+        if persist and sys.platform!="darwin":
             try:
                 OUTPUT_PREFS.write_text(json.dumps({"device_id":ident},
                     ensure_ascii=False,indent=2)+"\n",encoding="utf-8")
@@ -135,12 +186,12 @@ class AudioRoute:
         for preview in list(cls.players):
             try:
                 preview.apply_output_device(options[ident])
-                preview.sync_output_selector(ident)
+                preview.sync_output_selector(cls.selector_id())
             except RuntimeError:
                 pass
         for control in list(cls.controls):
             try:
-                index=control.findData(ident)
+                index=control.findData(cls.selector_id())
                 if index>=0:
                     blocked=control.blockSignals(True)
                     control.setCurrentIndex(index)
@@ -152,13 +203,8 @@ class AudioRoute:
     @classmethod
     def register_control(cls,control):
         cls.controls.add(control)
-        blocked=control.blockSignals(True)
-        control.clear()
-        for device in cls.devices():
-            control.addItem(device.description(),cls._id(device))
-        index=control.findData(cls.current_id())
-        if index>=0:control.setCurrentIndex(index)
-        control.blockSignals(blocked)
+        cls.populate(control)
+        cls.watch()
         control.currentIndexChanged.connect(
             lambda index:cls.choose(control.itemData(index)) if index>=0 else None)
 
@@ -192,6 +238,8 @@ class PreviewPlayer(QFrame):
         self._play_process = None
         self._native_qt = sys.platform in ("win32","darwin")
         self._qt_active = False
+        self._midi_events=None
+        self._live_midi=None
         self._paused = False
         self._duration_ms = 0
         self._anchor_ms = 0
@@ -202,7 +250,7 @@ class PreviewPlayer(QFrame):
         self._preview_compressor=None
 
         self.output = QAudioOutput(self)
-        self.output.setVolume(.85)
+        self.output.setVolume(1.)
         self.player = QMediaPlayer(self)
         self.player.setAudioOutput(self.output)
         AudioRoute.players.add(self)
@@ -258,9 +306,9 @@ class PreviewPlayer(QFrame):
         extras.addWidget(self.volume_label)
         self.volume = QSlider(Qt.Horizontal)
         self.volume.setRange(0, 100)
-        self.volume.setValue(85)
+        self.volume.setValue(100)
         self.volume.setMaximumWidth(115)
-        self.volume.valueChanged.connect(lambda v:self.output.setVolume(v/100.0))
+        self.volume.valueChanged.connect(self._set_volume)
         extras.addWidget(self.volume)
         extras.addSpacing(10)
         route = QHBoxLayout()
@@ -268,7 +316,7 @@ class PreviewPlayer(QFrame):
         route.addWidget(self.route_label)
         self.device_choice=QComboBox()
         self.device_choice.setToolTip("Elige dónde se escuchan el audio y los MIDI. "
-                        "No modifica el dispositivo predeterminado de Debian.")
+                        "En macOS sigue la salida del sistema; una elección manual dura esta sesión.")
         self.device_choice.setMinimumWidth(180)
         self.device_choice.setMaximumWidth(360)
         self.device_choice.currentIndexChanged.connect(self.on_output_changed)
@@ -300,7 +348,10 @@ class PreviewPlayer(QFrame):
         self._ticker=QTimer(self)
         self._ticker.setInterval(150)
         self._ticker.timeout.connect(self._tick_playback)
-        self._ticker.start()
+        self.playStateChanged.connect(self._set_playing_timer)
+        if self._native_qt and sys.platform=="darwin":
+            from preview_midi_live import service
+            QTimer.singleShot(0,lambda:service().warm(AudioRoute.selector_id(),self.director_sound.bank() if getattr(self,'director_sound',None) else None))
         self.volume.sliderReleased.connect(self._on_volume_change)
         self.refresh_output_devices()
         self._update_controls()
@@ -352,13 +403,7 @@ class PreviewPlayer(QFrame):
         form.addRow("Velocidad",speed)
         device=QComboBox(dialog)
         device.setObjectName("monitorPreviewSettingsOutput")
-        for output in AudioRoute.devices():
-            device.addItem(output.description(),AudioRoute._id(output))
-        idx=device.findData(AudioRoute.current_id())
-        if idx>=0:device.setCurrentIndex(idx)
-        device.currentIndexChanged.connect(
-            lambda index:AudioRoute.choose(device.itemData(index))
-            if index>=0 else None)
+        AudioRoute.register_control(device)
         form.addRow("Salida de escucha",device)
         note=QLabel("Estos ajustes afectan a la preescucha, no al archivo grabado.",dialog)
         note.setWordWrap(True)
@@ -391,15 +436,12 @@ class PreviewPlayer(QFrame):
         self.updateGeometry()
 
     def refresh_output_devices(self):
-        self.device_choice.blockSignals(True)
-        self.device_choice.clear()
-        for device in AudioRoute.devices():
-            self.device_choice.addItem(device.description(),AudioRoute._id(device))
+        AudioRoute.populate(self.device_choice)
+        AudioRoute.watch()
         ident=AudioRoute.current_id()
-        self.sync_output_selector(ident)
-        self.device_choice.blockSignals(False)
         if ident:
-            AudioRoute.choose(ident,persist=False)
+            device=next((d for d in AudioRoute.devices() if AudioRoute._id(d)==ident),None)
+            if device is not None:self.apply_output_device(device)
         else:
             self.status.setText("No se encuentra ningún dispositivo de salida de audio")
 
@@ -423,6 +465,10 @@ class PreviewPlayer(QFrame):
         was_paused=self._paused
         pos=self._position()
         self.output.setDevice(device)
+        if self._live_midi is not None:
+            self._stop_audio();self._set_clock(pos)
+            if not was_paused:self._prepare_midi()
+            return
         if was_active:
             self._stop_audio()
             if not was_paused:
@@ -453,7 +499,12 @@ class PreviewPlayer(QFrame):
         if not self._dragging:self.slider.setValue(self._current_ms)
         self.clock.setText(f"{timecode(self._current_ms)} / {timecode(self._duration_ms)}")
 
+    def _set_playing_timer(self,playing):
+        if playing:self._ticker.start()
+        else:self._ticker.stop()
+
     def _position(self):
+        if self._live_midi is not None:return min(self._duration_ms or 10**12,int(self._live_midi.position))
         if self._native_qt and self._qt_active:
             return self.player.position()
         if self._play_process is not None and not self._paused:
@@ -463,12 +514,16 @@ class PreviewPlayer(QFrame):
         return self._current_ms
 
     def _tick_playback(self):
-        if self._native_qt and self._qt_active:
+        if self._live_midi is not None:
+            self._set_clock(self._position())
+        elif self._native_qt and self._qt_active:
             self._set_clock(self.player.position())
         elif self._play_process is not None and not self._paused:
             self._set_clock(self._position())
 
     def _stop_audio(self):
+        if self._live_midi is not None:
+            live=self._live_midi;self._live_midi=None;live.stop(self)
         if self._qt_active:
             self._qt_active=False
             self.player.stop()
@@ -483,11 +538,12 @@ class PreviewPlayer(QFrame):
                 if self._paused:
                     try:os.kill(proc.processId(),signal.SIGCONT)
                     except (ProcessLookupError,OSError):pass
-                proc.terminate()
-                if not proc.waitForFinished(200):
-                    proc.kill()
-                    proc.waitForFinished(300)
-            proc.deleteLater()
+                try:proc.finished.disconnect()
+                except (RuntimeError,TypeError):pass
+                proc.setParent(QApplication.instance())
+                proc.finished.connect(proc.deleteLater)
+                proc.kill()
+            else:proc.deleteLater()
         self._paused=False
         self.play_button.setText("▶ Reproducir")
         if was_active:self.playStateChanged.emit(False)
@@ -526,15 +582,14 @@ class PreviewPlayer(QFrame):
         AudioRoute.claim_preview(self)
         self._stop_audio()
         if self._native_qt:
-            self.player.setSource(QUrl.fromLocalFile(str(self._prepared)))
+            source=QUrl.fromLocalFile(str(self._prepared))
+            if self.player.source()!=source:self.player.setSource(source)
             self.player.setPlaybackRate(float(self.speed.currentData() or 1.))
             self._qt_active=True
             self._paused=False
             self._anchor_ms=int(start_ms)
+            self.player.setPosition(int(start_ms))
             self.player.play()
-            if start_ms:
-                QTimer.singleShot(100,lambda:self.player.setPosition(int(start_ms))
-                    if self._qt_active else None)
             self.play_button.setText("Ⅱ Pausar")
             self.status.setText("Reproduciendo · "+self.device_choice.currentText())
             self.playStateChanged.emit(True)
@@ -613,6 +668,10 @@ class PreviewPlayer(QFrame):
         self._update_controls()
         return True
 
+    def _set_volume(self,v):
+        self.output.setVolume(v/100.)
+        if self._live_midi is not None:self._live_midi.gain=v/100.*getattr(self,"_midi_audition_gain",1.)
+
     def _on_volume_change(self):
         if self._native_qt:return
         if self._play_process is not None and not self._paused:
@@ -632,6 +691,7 @@ class PreviewPlayer(QFrame):
             self.status.setText("El archivo no existe")
             return False
         self._generation += 1
+        self._midi_events=None
         self._cancel_render()
         self._stop_audio()
         self.player.stop()
@@ -639,6 +699,7 @@ class PreviewPlayer(QFrame):
         self._delete_temp_files()
         self._set_duration(0)
         self._origin = path.resolve()
+        self.volume.setToolTip("Volumen digital de preescucha · 100 % = unidad")
         # MIDI no contiene PCM. Analizar solo el WAV real sintetizado
         # cuando termine la preparación, nunca el propio .mid.
         if self._origin.suffix.lower() in MIDI_SUFFIXES:
@@ -655,10 +716,16 @@ class PreviewPlayer(QFrame):
         self.detail.setText(self._origin.suffix.upper().lstrip(".") or "Audio")
         self.status.setText("Preparando archivo…" if autoplay else "Listo para escuchar")
         if self._origin.suffix.lower() in MIDI_SUFFIXES:
-            if autoplay:
-                self._prepare_midi()
-            else:
-                self.status.setText("Pulsa Reproducir para sintetizar y escuchar el MIDI")
+            if sys.platform=="darwin":
+                from preview_midi_live import service
+                self._midi_events=service().prepare(self._origin)
+            if autoplay:self._prepare_midi()
+            else:self.status.setText("MIDI listo para escuchar")
+        elif self._native_qt:
+            self._prepared=self._origin
+            self.player.setSource(QUrl.fromLocalFile(str(self._origin)))
+            # Metadata and decoder warmup are handled asynchronously by Qt.
+            if autoplay:self._start_audio()
         else:
             try:
                 info = probe_audio(self._origin)
@@ -691,12 +758,43 @@ class PreviewPlayer(QFrame):
         return path
 
     def _prepare_midi(self):
+        if self._midi_events is not None:
+            from preview_midi_live import service
+            AudioRoute.claim_preview(self)
+            before=AudioRoute.before_preview
+            if callable(before):before()
+            self._live_midi=service();self._qt_active=True
+            if self._live_midi.request(self,self._current_ms):
+                if self._live_midi is not None and self._live_midi.stream is None:self.status.setText("Preparando sintetizador MIDI…")
+                return
+            self._live_midi=None;self._qt_active=False
+        if getattr(self,"director_sound",None):
+            self._pending_play=False;self.status.setText("No se pudo iniciar SoundFont/DSP; comprueba banco y salida de audio.");self.error.emit(self.status.text());return
+        self._prepare_midi_render()
+
+    def _live_started(self,duration):
+        self._duration_ms=duration;self.slider.setRange(0,max(1,duration));self._pending_play=False
+        self._paused=False;self.play_button.setText("Ⅱ Pausar");self.status.setText("MIDI directo · "+self.device_choice.currentText())
+        self.playStateChanged.emit(True);self._update_controls()
+
+    def _live_finished(self):
+        self._stop_audio();self._set_clock(self._duration_ms)
+
+    def _live_failed(self,message):
+        self._live_midi=None;self._qt_active=False;self._pending_play=True;self._midi_events=None
+        if getattr(self,"director_sound",None):
+            self._pending_play=False;self.status.setText("SoundFont/DSP: "+message);self.error.emit(message);return
+        self.status.setText("MIDI directo no disponible; preparando escucha")
+        self._prepare_midi_render()
+
+    def _prepare_midi_render(self):
         path = self._create_temp(".wav")
         self._prepared = None
         self.status.setText("Sintetizando MIDI para escuchar…")
         if sys.platform=="darwin":
             from soundfont_catalog import system_soundfont
-            bank=system_soundfont()
+            settings=getattr(self,"director_sound",None)
+            bank=settings.bank() if settings else system_soundfont()
             if bank is None:
                 self.status.setText("No se encuentra el SoundFont General MIDI")
                 return
@@ -707,13 +805,13 @@ class PreviewPlayer(QFrame):
                 self.error.emit("FluidSynth integrado no disponible")
                 return
             self._launch_render(synth,[
-                "-ni","-g","0.7","-r","44100","-F",str(path),
-                str(bank),str(self._origin)],path)
+                "-ni","-g","0.2","-O","float","-r","44100","-F",str(path),
+                str(bank),str(self._origin)],path,level_midi=True)
         else:
             self._launch_render("timidity",[
-                str(self._origin),"-Ow","-o",str(path)],path)
+                str(self._origin),"-Ow","-o",str(path)],path,level_midi=True)
 
-    def _launch_render(self, command, args, result):
+    def _launch_render(self, command, args, result, level_midi=False):
         generation = self._generation
         job = QProcess(self)
         job.setProcessChannelMode(QProcess.MergedChannels)
@@ -731,6 +829,25 @@ class PreviewPlayer(QFrame):
                 msg = output.strip()[-250:] or "Error preparando el archivo"
                 self.status.setText(msg)
                 self.error.emit(msg)
+            elif level_midi:
+                # MIDI sintetizado en flotante con margen; preparar una copia
+                # de escucha PCM16 con techo seguro, sin tocar el archivo MIDI.
+                try:
+                    from compositor_session import native_audio_tool
+                    from preview_loudness import measure,audition_filter
+                    ffmpeg=native_audio_tool("ffmpeg")
+                    peak,rms=measure(result,ffmpeg)
+                    gain,filters=audition_filter(peak,rms)
+                    dest=self._create_temp(".wav")
+                    self.volume.setToolTip("Volumen digital · ajuste de escucha MIDI %+.1f dB; techo −1,5 dBFS. El original no cambia."%gain)
+                    self.status.setText("Ajustando nivel de escucha MIDI…")
+                    self._launch_render(ffmpeg,["-nostdin","-hide_banner","-loglevel","error","-i",str(result),
+                        "-af",filters,"-c:a","pcm_s16le",str(dest)],dest)
+                    return
+                except (OSError,ValueError,RuntimeError,subprocess.SubprocessError) as exc:
+                    self._pending_play=False
+                    self.status.setText("No se pudo preparar el nivel de escucha: "+str(exc))
+                    self.error.emit(str(exc))
             else:
                 self._prepared = result
                 # Mismo audio PCM que escucha el usuario, también para MIDI.
@@ -778,6 +895,11 @@ class PreviewPlayer(QFrame):
         if self._origin is None:
             self.status.setText("Selecciona primero un archivo")
             return
+        if self._live_midi is not None:
+            if self._live_midi.stream is None:return
+            self._live_midi.pause();self._paused=self._live_midi.paused
+            self.play_button.setText("▶ Continuar" if self._paused else "Ⅱ Pausar")
+            self.playStateChanged.emit(not self._paused);return
         if self._render is not None:
             self._pending_play=True
             return
@@ -849,8 +971,8 @@ class PreviewPlayer(QFrame):
         self._update_controls()
 
     def duration_changed(self,duration):
-        # Qt Multimedia solo aporta metadatos; FFplay emite el sonido real.
-        pass
+        if self._native_qt and self._prepared is not None and duration>0 and self._live_midi is None:
+            self._duration_ms=int(duration);self.slider.setRange(0,max(1,int(duration)));self._set_clock(self._current_ms);self._update_controls()
 
     def position_changed(self,position):
         pass
@@ -863,6 +985,8 @@ class PreviewPlayer(QFrame):
         desired=self.slider.value()
         active=self._play_process is not None or self._qt_active
         paused=self._paused
+        if self._live_midi is not None:
+            self._live_midi.seek(desired);self._set_clock(desired);return
         if self._native_qt:
             self.player.setPosition(int(desired))
             self._set_clock(desired)
@@ -875,6 +999,8 @@ class PreviewPlayer(QFrame):
         self.clock.setText(f"{timecode(value)} / {timecode(self._duration_ms)}")
 
     def change_speed(self):
+        if self._live_midi is not None:
+            self._live_midi.speed=float(self.speed.currentData() or 1.);return
         if self._native_qt:
             self.player.setPlaybackRate(float(self.speed.currentData() or 1.))
             return
@@ -889,7 +1015,7 @@ class PreviewPlayer(QFrame):
         pass
 
     def media_status(self,state):
-        if self._native_qt and state==QMediaPlayer.EndOfMedia:
+        if self._native_qt and self._live_midi is None and state==QMediaPlayer.EndOfMedia:
             self._qt_active=False
             self._paused=False
             self._set_clock(self._duration_ms)
@@ -906,11 +1032,11 @@ class PreviewPlayer(QFrame):
             proc = self._render
             self._render = None
             if proc.state() != QProcess.NotRunning:
-                proc.terminate()
-                if not proc.waitForFinished(500):
-                    proc.kill()
-                    proc.waitForFinished(800)
-            proc.deleteLater()
+                try:proc.finished.disconnect()
+                except RuntimeError:pass
+                proc.finished.connect(proc.deleteLater)
+                proc.kill()
+            else:proc.deleteLater()
 
     def _delete_temp_files(self):
         for temp in self._temp_files:

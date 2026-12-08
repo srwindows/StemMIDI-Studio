@@ -262,18 +262,59 @@ def decorate_results(main):
     root=widget.layout()
     items=_take(root)
     assert len(items)==6,len(items)
-    root.setContentsMargins(11,7,11,9);root.setSpacing(8)
+    # Los encabezados abarcan todo el área. Debajo: controles y preescucha
+    # a la izquierda; archivos a la derecha, a toda la altura disponible.
+    root.setContentsMargins(11,7,11,9)
+    root.setSpacing(8)
     _move(root,items,(0,1))
     columns=QHBoxLayout()
-    columns.setSpacing(9)
-    library=SectionCard("01 · ARCHIVOS DE ESTE PROYECTO","folder")
-    _move(library.body,items,(2,))
-    columns.addWidget(library,72)
+    columns.setContentsMargins(0,0,0,0)
+    columns.setSpacing(12)
+
+    left_panel=QWidget(widget)
+    left_panel.setObjectName('resultsLeftColumn')
+    left=QVBoxLayout(left_panel)
+    left.setContentsMargins(0,0,0,0)
+    left.setSpacing(9)
+    left_panel.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Expanding)
+    # advanced_tab_parity insertará el panel avanzado, siempre abierto,
+    # en la posición 0 de este layout y no en el ancho completo de página.
+
     listen=SectionCard("02 · PREESCUCHA Y EXPORTACIÓN","wave")
+    listen.setObjectName("resultsPreviewCard")
     _move(listen.body,items,(3,4,5))
-    listen.body.addStretch(1)
-    columns.addWidget(listen,28)
+    listen.body.setSpacing(7)
+    listen.body.setAlignment(widget.results_actions_container,Qt.AlignHCenter)
+    listen.body.setAlignment(widget.results_console,Qt.AlignHCenter)
+    listen.setMinimumWidth(710)
+    listen.setMaximumWidth(840)
+    listen.setMinimumHeight(320)
+    listen.setMaximumHeight(395)
+    listen.setSizePolicy(QSizePolicy.Preferred,QSizePolicy.Preferred)
+    preview_row=QHBoxLayout()
+    preview_row.setContentsMargins(0,0,0,0)
+    preview_row.setSpacing(0)
+    preview_row.addStretch(1)
+    preview_row.addWidget(listen,0)
+    preview_row.addStretch(1)
+    left.addLayout(preview_row,0)
+    left.addStretch(1)
+    columns.addWidget(left_panel,66)
+
+    library=SectionCard("01 · ARCHIVOS DE ESTE PROYECTO","folder")
+    library.setObjectName("resultsFilesCard")
+    _move(library.body,items,(2,))
+    library.body.setSpacing(4)
+    widget.table.setMinimumHeight(200)
+    widget.table.setMaximumHeight(16777215)
+    widget.table.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Expanding)
+    library.setMinimumWidth(310)
+    library.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Expanding)
+    columns.addWidget(library,34)
     root.addLayout(columns,1)
+    widget._results_left_panel=left_panel
+    widget._results_files_card=library
+    widget._results_preview_card=listen
     widget._empty_hint=EmptyTableIndicator(widget.table)
 
 def decorate_mixer(main):

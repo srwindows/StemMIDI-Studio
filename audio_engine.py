@@ -263,7 +263,9 @@ class CaptureWorker(QThread):
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists():
             raise FileExistsError("El archivo ya existe; no se sobrescribirá")
-        command = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin",
+        from compositor_session import native_audio_tool
+        command = [native_audio_tool("ffmpeg"), "-hide_banner",
+                   "-loglevel", "error", "-nostdin",
                    "-f", "f32le", "-ar", str(self.sample_rate),
                    "-ac", str(CHANNELS), "-i", "pipe:0", "-vn",
                    *codec, "-n", str(path)]

@@ -13,11 +13,11 @@ import threading
 import weakref
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal, QTimer, QRectF
-from PySide6.QtGui import QColor, QPainter, QPen, QBrush, QFont
+from PySide6.QtCore import Qt, Signal, QTimer, QRectF, QEvent, QMimeData, QUrl
+from PySide6.QtGui import QColor, QPainter, QPen, QBrush, QFont, QDrag, QCursor
 from PySide6.QtWidgets import (
     QWidget,QFrame,QLabel,QHBoxLayout,QVBoxLayout,QCheckBox,QProgressBar,
-    QPushButton,QSizePolicy
+    QPushButton,QSizePolicy,QApplication,QToolTip
 )
 from separation_pro_controls import instrument_for
 
@@ -228,7 +228,73 @@ class ReviewTrackLine(QFrame):
         self.stop=QPushButton("■")
         self.stop.hide()
         self.setFixedHeight(33)
-        self.setToolTip("Archivo: "+str(self.path)+"\nForma de onda real y VU del reproductor.")
+        self.setToolTip("Archivo: "+str(self.path)+"\nArrastra el nombre o la onda a otro módulo para utilizar este stem (copia).")
+        self._drag_origin=None
+        # La forma de onda y las etiquetas son hijos que reciben el ratón:
+        # sus eventos no llegan a mouseMoveEvent de la fila por defecto.
+        # Dejar libre el checkbox para que siga activando/silenciando.
+        self._drag_surfaces=(self.name,self.wave,self.vu)
+        for widget in self._drag_surfaces:
+            widget.installEventFilter(self)
+            widget.setCursor(Qt.OpenHandCursor)
+
+    def _drag_mime(self):
+        """Sólo se permite un archivo existente; no apuntar a stems eliminados."""
+        path=self.path.expanduser()
+        if (not path.is_file() or path.is_symlink()
+            or path.suffix.lower() not in
+            ('.wav','.flac','.mp3','.m4a','.ogg','.aiff','.aif','.aac','.opus','.wma')):
+            return None
+        mime=QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(str(path.resolve()))])
+        return mime
+
+    def _start_audio_drag(self):
+        mime=self._drag_mime()
+        if mime is None:
+            QToolTip.showText(QCursor.pos(),
+                "Este stem no está disponible en su ruta. Si fue eliminado "
+                "sin guardar, recupera primero el archivo.",self)
+            return False
+        drag=QDrag(self)
+        drag.setMimeData(mime)
+        drag.exec(Qt.CopyAction)
+        return True
+
+    def _drag_mouse(self,event):
+        kind=event.type()
+        if kind==QEvent.MouseButtonPress:
+            self._drag_origin=event.position().toPoint() if event.button()==Qt.LeftButton else None
+        elif kind==QEvent.MouseMove:
+            if (self._drag_origin is not None
+                and event.buttons() & Qt.LeftButton
+                and (event.position().toPoint()-self._drag_origin).manhattanLength()
+                    >= QApplication.startDragDistance()):
+                self._drag_origin=None
+                self._start_audio_drag()
+                return True
+        elif kind==QEvent.MouseButtonRelease:
+            self._drag_origin=None
+        return False
+
+    def eventFilter(self,widget,event):
+        if widget in self._drag_surfaces and self._drag_mouse(event):
+            return True
+        return super().eventFilter(widget,event)
+
+    def mousePressEvent(self,event):
+        self._drag_mouse(event)
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self,event):
+        if self._drag_mouse(event):
+            event.accept()
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self,event):
+        self._drag_mouse(event)
+        super().mouseReleaseEvent(event)
 
 def install_results_review(main):
     """Un transporte real controla mezcla, mute y VU sin Play/Stop por fila."""
@@ -348,6 +414,7 @@ class SeparationSettingsHistory:
         self.sep=sep
         self.undo_button=undo
         self.redo_button=redo
+        self.reset_button=reset
         self._locked=False
         self._states=[]
         self._index=-1

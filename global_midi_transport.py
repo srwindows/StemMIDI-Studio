@@ -9,7 +9,7 @@ from pathlib import Path
 
 from PySide6.QtCore import Qt,QTimer,QSignalBlocker
 from PySide6.QtWidgets import (QFrame,QHBoxLayout,QLabel,QComboBox,QPushButton,
-                              QSlider,QProgressBar)
+                              QSlider,QProgressBar,QFileDialog,QMessageBox)
 from preview_player import PreviewPlayer,timecode,AudioRoute
 from studio_home import MIDI
 
@@ -42,21 +42,43 @@ class GlobalMidiTransport(QFrame):
         row=QHBoxLayout(self)
         row.setContentsMargins(8,3,8,4)
         row.setSpacing(5)
+        # Compositor: selector de SoundFont por pista + archivo MIDI.
+        # En el resto de módulos se conserva el transporte MIDI original.
+        self.sf_label=QLabel("SoundFont")
+        self.sf_label.setToolTip("Banco que reproduce la pista MIDI seleccionada")
+        row.addWidget(self.sf_label)
+        self.soundfonts=QComboBox(self)
+        self.soundfonts.setObjectName("compositorPerTrackSoundFont")
+        self.soundfonts.setMinimumWidth(135)
+        self.soundfonts.setFixedWidth(232)
+        self.soundfonts.setSizeAdjustPolicy(
+            QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.soundfonts.setMinimumContentsLength(16)
+        self.soundfonts.setToolTip(
+            "Banco SF2/SF3 de la pista MIDI seleccionada; cada pista guarda "
+            "su propio SoundFont, utilizado también al exportar audio")
+        self.soundfonts.currentIndexChanged.connect(self._bank_changed)
+        row.addWidget(self.soundfonts,0)
+        self.load_bank_btn=QPushButton("Cargar banco…",self)
+        self.load_bank_btn.setObjectName("compositorLoadSoundfont")
+        self.load_bank_btn.setToolTip(
+            "Importar SoundFont SF2/SF3 externo al gestor local de bancos")
+        self.load_bank_btn.clicked.connect(self.load_external_bank)
+        row.addWidget(self.load_bank_btn)
         self.caption=QLabel("MIDI · GLOBAL")
         self.caption.setToolTip("Reproductor disponible en todas las pestañas. No cambia de módulo.")
         row.addWidget(self.caption)
         self.files=QComboBox(self)
         self.files.setObjectName("globalMidiFiles")
-        self.files.setMinimumWidth(155)
-        self.files.setMaximumWidth(285)
+        self.files.setFixedWidth(265)
         self.files.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
         self.files.setMinimumContentsLength(16)
         self.files.setToolTip("MIDI del proyecto activo · selecciona y pulsa ▶. No abre el editor.")
         self.files.currentIndexChanged.connect(self._source_changed)
-        row.addWidget(self.files,2)
+        row.addWidget(self.files,0)
         self.open_button=QPushButton("Abrir…",self)
         self.open_button.setToolTip("Elegir un MIDI externo para escucharlo, sin importarlo al proyecto.")
-        self.open_button.clicked.connect(self.open_midi)
+        self.open_button.clicked.connect(self._open_clicked)
         row.addWidget(self.open_button)
         self.play=QPushButton("▶",self)
         self.play.setObjectName("globalMidiPlay")
@@ -97,6 +119,7 @@ class GlobalMidiTransport(QFrame):
         self.status.setMinimumWidth(55)
         self.status.setMaximumWidth(115)
         row.addWidget(self.status)
+        self._trailing_space=row.addStretch(1)
         self.preview=PreviewPlayer("MIDI GLOBAL",self)
         self.preview.hide()
         self.preview.error.connect(self._error)
@@ -106,6 +129,13 @@ class GlobalMidiTransport(QFrame):
         self._catalog=()
         self._cached_scan=0.
         self._followed_preview=None
+        self._composer_mode=False
+        self._composer_catalog=()
+        self._soundfont_catalog=()
+        self._last_composer_refresh=0.
+        self.sf_label.hide()
+        self.soundfonts.hide()
+        self.load_bank_btn.hide()
         self._timer=QTimer(self)
         self._timer.setInterval(120)
         self._timer.timeout.connect(self.refresh)
@@ -116,6 +146,164 @@ class GlobalMidiTransport(QFrame):
         return (getattr(self.main,"project_id",None),
                 str(getattr(self.main,"project_dir",None) or ""))
 
+    def _is_composer(self):
+        editor=getattr(self.main,"composer_tab",None)
+        return editor is not None and self.main.tabs.currentWidget() is editor
+
+    def _view_mode(self):
+        composing=self._is_composer()
+        if composing==self._composer_mode:return
+        self._composer_mode=composing
+        if composing and (
+            self.preview._qt_active or self.preview._render is not None):
+            self.stop()
+        self.sf_label.setVisible(composing)
+        self.soundfonts.setVisible(composing)
+        self.load_bank_btn.setVisible(composing)
+        for control in (self.play,self.pause,self.stop_button,self.timeline,
+                        self.clock,self.status,*self.vus.values(),
+                        *self.vu_db.values()):
+            control.setVisible(not composing)
+        self.caption.setText("Pistas MIDI" if composing else "MIDI · GLOBAL")
+        self.open_button.setText("Añadir" if composing else "Abrir…")
+        self.open_button.setToolTip(
+            "Añadir archivos MIDI o audio externos al editor de pistas"
+            if composing else
+            "Seleccionar un MIDI externo para escucharlo sin importarlo")
+        self.files.setToolTip(
+            "MIDI del editor de pistas. Selecciona uno para activar su pista."
+            if composing else "MIDI del proyecto; pulsa ▶ para escuchar")
+        self._catalog=()
+        self._composer_catalog=()
+        self._cached_scan=0.
+        if composing:self._refresh_composer(force=True)
+        else:self.refresh_catalog(force=True)
+
+    def _refresh_banks(self,track):
+        from compositor_soundfonts import banks
+        available=tuple(banks())
+        stored=(str(track.get("soundfont")) if track and
+                track.get("soundfont") else None)
+        if available!=self._soundfont_catalog:
+            self._soundfont_catalog=available
+            with QSignalBlocker(self.soundfonts):
+                self.soundfonts.clear()
+                for index,(title,path) in enumerate(available):
+                    self.soundfonts.addItem(title,None if index==0 and
+                        title.startswith("FluidR3 GM") else path)
+                    self.soundfonts.setItemData(
+                        index,path,Qt.ToolTipRole)
+        index=self.soundfonts.findData(stored)
+        with QSignalBlocker(self.soundfonts):
+            self.soundfonts.setCurrentIndex(max(0,index))
+        enabled=track is not None and track.get("type")=="midi"
+        self.soundfonts.setEnabled(enabled and bool(available))
+        self.load_bank_btn.setEnabled(enabled)
+
+    def _refresh_composer(self,force=False):
+        import time
+        editor=getattr(self.main,"composer_tab",None)
+        if editor is None:return
+        now=time.monotonic()
+        if not force and now-self._last_composer_refresh<.2:return
+        self._last_composer_refresh=now
+        choices=[]
+        for t in editor.session.state["tracks"]:
+            if t["type"]!="midi":continue
+            if not t["clips"]:
+                choices.append((t["name"]+" · vacía",t["id"],None))
+            for clip in t["clips"]:
+                choices.append((t["name"]+" · "+clip["label"],
+                                t["id"],clip["id"]))
+        identity=tuple(choices)
+        selected=editor.selected_track()
+        current=(self.files.currentData() if self._composer_mode else None)
+        chosen=None
+        if selected and selected["type"]=="midi":
+            if editor.selected_clip_id and any(c["id"]==
+                    editor.selected_clip_id for c in selected["clips"]):
+                chosen=(selected["id"],editor.selected_clip_id)
+            elif (isinstance(current,tuple) and
+                  current[0]==selected["id"]):
+                chosen=current
+            else:
+                chosen=next(((tid,cid) for _,tid,cid in choices
+                            if tid==selected["id"]),None)
+        if identity!=self._composer_catalog:
+            with QSignalBlocker(self.files):
+                self.files.clear()
+                for label,tid,cid in choices:
+                    self.files.addItem(label,(tid,cid))
+                    self.files.setItemData(self.files.count()-1,
+                        label,Qt.ToolTipRole)
+            self._composer_catalog=identity
+        index=self.files.findData(chosen) if chosen else -1
+        if chosen is not None and index>=0 and self.files.currentIndex()!=index:
+            with QSignalBlocker(self.files):self.files.setCurrentIndex(index)
+        self._refresh_banks(selected)
+
+    def _composer_selected_midi(self):
+        editor=getattr(self.main,"composer_tab",None)
+        if editor is None:return
+        item=self.files.currentData()
+        if not isinstance(item,tuple) or len(item)!=2:return
+        track_id,clip_id=item
+        try:track=editor.session.track(track_id)
+        except (KeyError,StopIteration):return
+        row=next((idx for idx,t in enumerate(editor.session.state["tracks"])
+                  if t["id"]==track_id),-1)
+        if row>=0:editor.track_table.selectRow(row)
+        if clip_id:
+            editor.select_clip(clip_id)
+        self._refresh_banks(track)
+
+    def _bank_changed(self,*_):
+        if not self._is_composer():return
+        editor=self.main.composer_tab
+        track=editor.selected_track()
+        if track is None or track["type"]!="midi":return
+        bank=self.soundfonts.currentData()
+        if bank==track.get("soundfont"):return
+        try:
+            if editor.session.update_track(track["id"],soundfont=bank):
+                if editor._live_audio.active:editor.stop_play()
+                editor._live_audio.prewarm_midi(editor.session)
+                editor.refresh_timeline(editor.selected_clip_id)
+                editor.status.setText(
+                    "SoundFont de «"+track["name"]+"»: "+
+                    self.soundfonts.currentText()+". Resto de pistas intacto.")
+        except (ValueError,OSError) as exc:
+            self._refresh_banks(track)
+            editor.status.setText("No se pudo seleccionar SoundFont: "+str(exc))
+
+    def load_external_bank(self):
+        if not self._is_composer():return
+        editor=self.main.composer_tab
+        track=editor.selected_track()
+        if track is None or track["type"]!="midi":
+            editor.status.setText("Selecciona primero una pista MIDI")
+            return
+        path,_=QFileDialog.getOpenFileName(
+            self,"Instalar SoundFont SF2/SF3",str(Path.home()),
+            "Bancos SoundFont (*.sf2 *.sf3)")
+        if not path:return
+        try:
+            from compositor_soundfonts import import_bank
+            copied=import_bank(path)
+            self._soundfont_catalog=()
+            self._refresh_banks(track)
+            idx=self.soundfonts.findData(copied)
+            if idx<0:raise ValueError("No se registró el banco cargado")
+            self.soundfonts.setCurrentIndex(idx)
+        except (OSError,ValueError) as exc:
+            editor.status.setText("SoundFont: "+str(exc))
+
+    def _open_clicked(self):
+        if self._is_composer():
+            self.main.composer_tab.import_media()
+            self._refresh_composer(force=True)
+        else:self.open_midi()
+
     def reset_project(self):
         """Cerrar el MIDI del proyecto anterior y la preescucha temporal."""
         self.preview.clear()
@@ -123,6 +311,7 @@ class GlobalMidiTransport(QFrame):
         self._catalog=()
         self._cached_scan=0.
         self._followed_preview=None
+        self._composer_catalog=()
         self._project_key=self._project_signature()
         with QSignalBlocker(self.files):
             self.files.clear()
@@ -172,6 +361,9 @@ class GlobalMidiTransport(QFrame):
 
     def refresh_catalog(self,force=False):
         import time
+        if self._is_composer():
+            self._refresh_composer(force=force)
+            return
         signature=self._project_signature()
         if signature!=self._project_key:
             self.reset_project()
@@ -227,6 +419,9 @@ class GlobalMidiTransport(QFrame):
         if filename:self.select_file(filename,play=True)
 
     def _source_changed(self,_index):
+        if self._is_composer():
+            self._composer_selected_midi()
+            return
         self._update_controls()
         path=self.files.currentData()
         if path:self.status.setText("Listo")
@@ -311,6 +506,10 @@ class GlobalMidiTransport(QFrame):
         self.play.setText("Ⅱ" if running and not p._paused else "▶")
 
     def refresh(self):
+        self._view_mode()
+        if self._is_composer():
+            self._refresh_composer()
+            return
         self.refresh_catalog()
         p=self._current_midi_preview()
         active=bool(p._play_process is not None or p._qt_active)
@@ -333,10 +532,7 @@ class GlobalMidiTransport(QFrame):
         vu=getattr(p,"_measured_vu",None)
         sample=(0.,0.)
         if active and not p._paused and vu is not None:
-            index=int(max(0,p._position())/100)
-            if index<len(vu.levels):
-                gain=p.volume.value()/100.
-                sample=(vu.levels[index][0]*gain,vu.levels[index][1]*gain)
+            sample=vu.sample_at(p._position())[2:]
         for index,channel in enumerate(("L","R")):
             self.vus[channel].setValue(self._db_norm(sample[index]))
             self.vu_db[channel].setToolTip(
@@ -365,5 +561,7 @@ def install(main):
             bar.stop()
         bar.setVisible(visible)
     main.tabs.currentChanged.connect(_show_for_tab)
+    main.tabs.currentChanged.connect(lambda *_:bar._view_mode())
     _show_for_tab()
+    bar._view_mode()
     return bar

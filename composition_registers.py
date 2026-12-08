@@ -41,7 +41,13 @@ def bounds_for_role(role,context,requested_octave,program_profile,
         if role=="melody":
             center=max(lo,min(hi,12*(requested_octave+1)+0))
             return (lo,hi,center),None
-        return (max(36,lo-5),min(hi,84),None),None
+        # Harmony consumes an integer center, just like melody.  Use
+        # the user's octave without forcing automatic register separation.
+        lower=max(21,lo);upper=min(hi,96)
+        if upper-lower<12:
+            return None,"El instrumento no dispone de una tesitura armónica suficiente."
+        center=max(lower,min(upper-12,12*int(requested_octave)))
+        return (lower,upper,center),None
 
     if role=="melody":
         # No llevar la línea principal a C3 por un valor bajo heredado del

@@ -17,7 +17,15 @@ def _stable_id(mic):
     return "soundcard:"+str(mic.id)
 
 def _audio():
-    import soundcard
+    if sys.platform=="darwin":
+        import warnings
+        # SoundCard's module import always warns about WASAPI-style loopback;
+        # actual system loopback uses ScreenCaptureKit, not SoundCard.
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore",message="^macOS does not support loopback recording functionality$",category=Warning,module=r"soundcard\.coreaudio")
+            import soundcard
+    else:
+        import soundcard
     return soundcard
 
 def get_sources(include_mics=False):
@@ -26,7 +34,7 @@ def get_sources(include_mics=False):
         from macos_system_audio import (SYSTEM_AUDIO_SOURCE,
                                         system_audio_library,system_output_name)
         if system_audio_library() is not None:
-            # La salida GM no devuelve por USB la mezcla que recibe.
+            # La salida FANTOM no devuelve por USB la mezcla que recibe.
             # ScreenCaptureKit sí captura YouTube sin cambiar de salida.
             destination=system_output_name()
             result.append({"name":SYSTEM_AUDIO_SOURCE,
@@ -50,7 +58,7 @@ def get_sources(include_mics=False):
                            "kind":"input"})
         return result
     sc=_audio()  # consultar entradas solo cuando se solicitan expresamente
-    for mic in sc.all_microphones(include_loopback=True):
+    for mic in sc.all_microphones(include_loopback=sys.platform!="darwin"):
         loop=bool(getattr(mic,"isloopback",False))
         # macOS no expone monitor de salida sin dispositivo virtual.
         if not include_mics and not loop and sys.platform!="darwin":
@@ -67,10 +75,10 @@ def default_source():
         if system_audio_library() is not None:
             return SYSTEM_AUDIO_SOURCE
     sc=_audio()
-    for mic in sc.all_microphones(include_loopback=True):
+    for mic in sc.all_microphones(include_loopback=sys.platform!="darwin"):
         if getattr(mic,"isloopback",False):
             return _stable_id(mic)
-    microphones=sc.all_microphones(include_loopback=True)
+    microphones=sc.all_microphones(include_loopback=sys.platform!="darwin")
     return _stable_id(microphones[0]) if microphones else None
 
 def record_chunks(device,stop_event,rate=48000,frames=4096):
@@ -81,7 +89,7 @@ def record_chunks(device,stop_event,rate=48000,frames=4096):
             return
     sc=_audio()
     ident=str(device).removeprefix("soundcard:")
-    microphones=sc.all_microphones(include_loopback=True)
+    microphones=sc.all_microphones(include_loopback=sys.platform!="darwin")
     if ident.startswith("name:"):
         name=unquote(ident.removeprefix("name:"))
         microphone=next((mic for mic in microphones if str(mic.name)==name),None)

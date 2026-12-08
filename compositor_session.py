@@ -11,14 +11,36 @@ from pathlib import Path
 import hashlib
 import json
 import math
+import re
 import shutil
 import subprocess
 import tempfile
 import uuid
 
+def native_audio_tool(name):
+    """Resolver motores integrados sin depender del PATH del usuario."""
+    import os
+    import sys
+    from studio_paths import resource_root
+    root=resource_root(__file__)
+    env=os.environ.get("STEMMIDI_"+name.upper())
+    candidates=[env,shutil.which(name),
+                root/"vendor"/"native"/"bin"/name,
+                root/"native"/"bin"/name,
+                Path(sys.executable).resolve().parent/name,
+                Path(sys.executable).resolve().parent.parent/"Resources"/"vendor"/"native"/"bin"/name]
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file() and os.access(candidate,os.X_OK):
+            return str(candidate)
+    return name
+
+
 AUDIO={".wav",".flac",".mp3",".ogg",".m4a",".aif",".aiff",".opus"}
 MIDI={".mid",".midi",".kar"}
 EXTENSIONS=AUDIO|MIDI
+TRACK_COLORS=("#168cbe","#9957c7","#22a67b","#d69c26","#d05b88",
+              "#497dd8","#e4783b","#35a9b5","#a6b53b","#aa66de",
+              "#d65c58","#728bd6","#329b56","#bc7a38","#cf62b0","#5f9dad")
 
 
 def probe(path):
@@ -41,7 +63,7 @@ def _probe_cached(file_path,size,mtime_ns):
             duration=float(mido.MidiFile(str(path)).length)
         else:
             process=subprocess.run(
-                ["ffprobe","-v","error","-show_entries",
+                [native_audio_tool("ffprobe"),"-v","error","-show_entries",
                  "format=duration","-of","default=noprint_wrappers=1:nokey=1",
                  str(path)],capture_output=True,text=True,timeout=22,check=True)
             duration=float(process.stdout.strip())
@@ -55,7 +77,10 @@ def _probe_cached(file_path,size,mtime_ns):
 class CompositorSession:
     def __init__(self,project=None):
         self.project=None
-        self.state={"version":1,"bpm":120,"tracks":[]}
+        self.state={"version":1,"bpm":120,"tracks":[],"master_volume":1.,
+                    "loop":{"start":4.,"end":32.,"enabled":False},
+                    "master_eq":{"enabled":False,"gain":0.,"frequency":1000.,
+                                 "q":1.,"low":0.,"mid":0.,"high":0.}}
         self.undo_stack=[]
         self.redo_stack=[]
         if project:self.open_project(project)
@@ -70,7 +95,10 @@ class CompositorSession:
         """Load and validate BEFORE abandoning the previous session."""
         root=Path(project).resolve() if project else None
         if root==self.project:return
-        state={"version":1,"bpm":120,"tracks":[]}
+        state={"version":1,"bpm":120,"tracks":[],"master_volume":1.,
+               "loop":{"start":4.,"end":32.,"enabled":False},
+                    "master_eq":{"enabled":False,"gain":0.,"frequency":1000.,
+                                 "q":1.,"low":0.,"mid":0.,"high":0.}}
         if root is not None:
             if not root.is_dir():raise FileNotFoundError(root)
             manifest=root/"compositor"/"arreglo.json"
@@ -78,10 +106,58 @@ class CompositorSession:
                 data=json.loads(manifest.read_text(encoding="utf8"))
                 self._validate(data)
                 state=data
+                state.setdefault("loop",{"start":4.,"end":32.,"enabled":False})
+                from compositor_eq import DEFAULT_EQ
+                state.setdefault("master_eq",dict(DEFAULT_EQ))
+                state.setdefault("master_volume",1.)
         self.project=root
         self.state=state
+        self._normalize_track_controls()
         self.undo_stack.clear()
         self.redo_stack.clear()
+
+    def _next_track_color(self):
+        used={t.get("color","").lower() for t in self.state["tracks"] if t.get("color")}
+        return next((color for color in TRACK_COLORS if color not in used),
+                    TRACK_COLORS[len(self.state["tracks"])%len(TRACK_COLORS)])
+
+    def _normalize_track_controls(self):
+        tracks=self.state["tracks"]
+        solo_active=any(t["solo"] for t in tracks)
+        for track in tracks:
+            if not track.get("color"):track["color"]=self._next_track_color()
+            if solo_active:track["mute"]=not track["solo"]
+
+    def _append_track(self,track):
+        track["color"]=self._next_track_color()
+        if any(t["solo"] for t in self.state["tracks"]):track["mute"]=True
+        self.state["tracks"].append(track)
+
+    def set_all_track_mix(self,key,enabled):
+        if key not in ("mute","solo"):raise ValueError("Control de pista inválido")
+        old=deepcopy(self.state)
+        for track in self.state["tracks"]:
+            track["mute"]=bool(enabled) if key=="mute" else False
+            track["solo"]=bool(enabled) if key=="solo" else False
+        return self.commit(old)
+
+    def _set_track_mix_mode(self,track,key,enabled):
+        enabled=bool(enabled)
+        tracks=self.state["tracks"]
+        if key=="solo":
+            if enabled:
+                # Solo acumulativo: conservar todos los solos anteriores.
+                track["solo"]=True
+                for item in tracks:
+                    item["mute"]=not item["solo"]
+            else:
+                track["solo"]=False
+                track["mute"]=any(t["solo"] for t in tracks)
+        else:
+            track["mute"]=enabled
+            # M y S nunca pueden quedar activados simultáneamente.
+            if enabled:track["solo"]=False
+            elif any(t["solo"] for t in tracks):track["solo"]=True
 
     def _validate(self,data):
         """Rechazar sesiones corruptas sin ejecutar rutas ni perder cambios."""
@@ -91,6 +167,30 @@ class CompositorSession:
         if (isinstance(bpm,bool) or not isinstance(bpm,(int,float)) or
                 not math.isfinite(bpm) or not 35<=bpm<=300):
             raise ValueError("Tempo de proyecto fuera de rango")
+        loop=data.get("loop")
+        if loop is not None:
+            if not isinstance(loop,dict) or not isinstance(loop.get("enabled"),bool):
+                raise ValueError("Estado del bucle incompatible")
+            start,end=loop.get("start"),loop.get("end")
+            if any(isinstance(v,bool) or not isinstance(v,(int,float))
+                   or not math.isfinite(v) or v<0 or v>1e7
+                   for v in (start,end)) or end<=start:
+                raise ValueError("Límites de bucle incompatibles")
+        volume=data.get("master_volume",1.)
+        if (isinstance(volume,bool) or not isinstance(volume,(int,float))
+                or not math.isfinite(volume) or not 0.<=volume<=1.):
+            raise ValueError("Volumen máster fuera de rango")
+        master_eq=data.get("master_eq")
+        if master_eq is not None:
+            if not isinstance(master_eq,dict) or not isinstance(
+                    master_eq.get("enabled"),bool):
+                raise ValueError("EQ máster: estado inválido")
+            from compositor_eq import RANGES
+            for key,(lo,hi,_) in RANGES.items():
+                value=master_eq.get(key)
+                if (isinstance(value,bool) or not isinstance(value,(int,float))
+                    or not math.isfinite(value) or not lo<=value<=hi):
+                    raise ValueError("EQ máster: parámetro inválido "+key)
         tracks=data.get("tracks")
         if not isinstance(tracks,list) or len(tracks)>128:
             raise ValueError("Lista de pistas inválida o demasiado grande")
@@ -106,6 +206,16 @@ class CompositorSession:
                 raise ValueError("Tipo de pista desconocido")
             if not isinstance(track.get("name"),str):
                 raise ValueError("Nombre de pista inválido")
+            bank=track.get("soundfont")
+            if bank is not None and (not isinstance(bank,str) or
+                    "\x00" in bank or
+                    Path(bank).suffix.lower() not in (".sf2",".sf3")):
+                raise ValueError("Banco SoundFont de pista inválido")
+            color=track.get("color")
+            if color is not None and (
+                    not isinstance(color,str) or
+                    re.fullmatch(r"#[0-9a-fA-F]{6}",color) is None):
+                raise ValueError("Color individual de pista inválido")
             if not isinstance(track.get("mute"),bool) or not isinstance(
                     track.get("solo"),bool):
                 raise ValueError("Mute/Solo inválido")
@@ -114,6 +224,17 @@ class CompositorSession:
                 if (isinstance(value,bool) or not isinstance(value,(int,float))
                         or not math.isfinite(value) or not low<=value<=high):
                     raise ValueError("Control de pista inválido: "+key)
+            eq=track.get("eq")
+            if eq is not None:
+                if not isinstance(eq,dict) or not isinstance(eq.get("enabled"),bool):
+                    raise ValueError("EQ: estado inválido")
+                for key,low,high in (("gain",-18.,18.),("frequency",40.,16000.),
+                                     ("q",.3,12.),("low",-12.,12.),
+                                     ("mid",-12.,12.),("high",-12.,12.)):
+                    v=eq.get(key)
+                    if (isinstance(v,bool) or not isinstance(v,(int,float))
+                        or not math.isfinite(v) or not low<=v<=high):
+                        raise ValueError("EQ: parámetro inválido "+key)
             clips=track.get("clips")
             if not isinstance(clips,list) or len(clips)>500:
                 raise ValueError("Lista de clips inválida o demasiado grande")
@@ -140,6 +261,17 @@ class CompositorSession:
                             (value<=0 if key=="duration" else value<0)
                             or value>1e7):
                         raise ValueError("Tiempo de clip inválido: "+key)
+                if "loop_enabled" in clip and not isinstance(
+                        clip["loop_enabled"],bool):
+                    raise ValueError("El modo loop debe estar activado o desactivado")
+                if clip.get("loop_enabled",False):
+                    period=clip.get("loop_period")
+                    if isinstance(period,bool) or not isinstance(
+                            period,(int,float)) or not math.isfinite(period) or (
+                            not .01<=period<=clip["duration"]+1e-6):
+                        raise ValueError("Duración de ciclo de loop inválida")
+                    if clip["duration"]>1200:
+                        raise ValueError("Loop demasiado largo")
                 for key,low,high in (("gain",0.,4.),
                                      ("fade_in",0.,clip["duration"]),
                                      ("fade_out",0.,clip["duration"])):
@@ -248,7 +380,7 @@ class CompositorSession:
                       if name else f"{kind.upper()} {number:02}",
                "type":kind,"mute":False,"solo":False,
                "volume":1.,"pan":0.,"clips":[]}
-        self.state["tracks"].append(track)
+        self._append_track(track)
         self.commit(previous)
         return track["id"]
 
@@ -267,7 +399,7 @@ class CompositorSession:
             track={"id":uuid.uuid4().hex,"name":Path(source).stem,
                    "type":kind,"mute":False,"solo":False,
                    "volume":1.,"pan":0.,"clips":[]}
-            self.state["tracks"].append(track)
+            self._append_track(track)
         copy=deepcopy(clip_data)
         copy["id"]=uuid.uuid4().hex
         copy["beat"]=max(0.,float(at_beat))
@@ -290,19 +422,51 @@ class CompositorSession:
         self.commit(before)
         return clone["id"]
 
+    def repeat_as_loop(self,clip_ids,repetitions):
+        """Repetir el grupo en compases exactos; una sola acción Deshacer."""
+        if not isinstance(repetitions,int) or not 1<=repetitions<=64:
+            raise ValueError("Elige entre 1 y 64 repeticiones")
+        wanted=set(clip_ids)
+        originals=[(track,clip) for track in self.state["tracks"]
+                   for clip in track["clips"] if clip["id"] in wanted]
+        if not originals or len(originals)!=len(wanted):
+            raise ValueError("No hay clips válidos seleccionados")
+        bpm=float(self.state["bpm"])
+        start=min(float(c["beat"]) for _,c in originals)
+        end=max(float(c["beat"])+float(c["duration"])*bpm/60.
+                for _,c in originals)
+        span=end-start
+        if span<=0:raise ValueError("La selección no tiene duración")
+        if any(len(t["clips"])+sum(owner["id"]==t["id"]
+              for owner,_ in originals)*repetitions>500
+              for t in self.state["tracks"]):
+            raise ValueError("Se superarían los 500 clips por pista")
+        old=deepcopy(self.state)
+        created=[]
+        for i in range(1,repetitions+1):
+            for track,clip in originals:
+                item=deepcopy(clip)
+                item["id"]=uuid.uuid4().hex
+                item["beat"]=round(float(clip["beat"])+span*i,6)
+                track["clips"].append(item)
+                created.append(item["id"])
+        self.commit(old)
+        return created
+
     def add(self,path,track_id=None,at_beat=0):
         typ,duration=probe(path)
         previous=deepcopy(self.state)
-        rel=self._materialize(path)
         track=next((t for t in self.state["tracks"]
                     if t["id"]==track_id),None)
+        if track_id is not None and track is None:raise ValueError("Pista destino inexistente")
         if track is not None and track["type"]!=typ:
             raise ValueError("No se pueden mezclar MIDI y audio en una pista")
+        rel=self._materialize(path)
         if track is None:
             track={"id":uuid.uuid4().hex,"name":Path(path).stem,
                    "type":typ,"mute":False,"solo":False,
                    "volume":1.,"pan":0.,"clips":[]}
-            self.state["tracks"].append(track)
+            self._append_track(track)
         clip={"id":uuid.uuid4().hex,"file":rel,"label":Path(path).name,
               "beat":max(0.,float(at_beat)),"offset":0.,"duration":duration,
               "source_duration":duration,"gain":1.,"fade_in":0.,"fade_out":0.}
@@ -319,15 +483,90 @@ class CompositorSession:
                 if c["id"]==id:return t,c
         raise KeyError(id)
 
+    def update_master_volume(self,value):
+        value=max(0.,min(1.,float(value)))
+        if value==self.state.get("master_volume",1.):return False
+        old=deepcopy(self.state)
+        self.state["master_volume"]=value
+        return self.commit(old)
+
+    def update_master_eq(self,values):
+        """Solo el bus estéreo final. Persiste con Deshacer/Rehacer."""
+        from compositor_eq import normalise_eq,DEFAULT_EQ
+        normalized=normalise_eq(values)
+        if normalized==self.state.get("master_eq",DEFAULT_EQ):
+            return False
+        old=deepcopy(self.state)
+        self.state["master_eq"]=normalized
+        return self.commit(old)
+
     def update_track(self,id,**changes):
         t=self.track(id)
         old=deepcopy(self.state)
         for key,value in changes.items():
             if key=="name":t[key]=str(value).strip()[:110] or "Pista"
-            elif key in ("mute","solo"):t[key]=bool(value)
+            elif key in ("mute","solo"):self._set_track_mix_mode(t,key,value)
             elif key=="volume":t[key]=min(2.,max(0.,float(value)))
             elif key=="pan":t[key]=min(1.,max(-1.,float(value)))
+            elif key=="soundfont":
+                if t["type"]!="midi":
+                    raise ValueError("Los SoundFonts solo se asignan a pistas MIDI")
+                if value is not None and value!="":
+                    from compositor_soundfonts import _validate_bank
+                    t[key]=str(_validate_bank(value))
+                else:t[key]=None
+            elif key=="color":
+                if not isinstance(value,str) or not re.fullmatch(
+                        r"#[0-9a-fA-F]{6}",value):
+                    raise ValueError("Color de pista no válido")
+                t[key]=value.lower()
+            elif key=="eq":
+                from compositor_eq import normalise_eq
+                t[key]=normalise_eq(value)
             else:raise ValueError("Parámetro de pista no editable")
+        return self.commit(old)
+
+    def set_clip_loop(self,id,enabled,*,new_duration=None):
+        """Modo loop por CLIP, para pistas de audio o MIDI, con Undo."""
+        track,clip=self.clip(id)
+        source=session_source=self.file_for(clip)
+        _,full=probe(source)
+        offset=float(clip.get("offset",0.))
+        source_available=max(.01,full-offset)
+        period=float(clip.get("loop_period",clip["duration"]))
+        if not clip.get("loop_enabled",False):
+            period=min(period,source_available)
+        if not math.isfinite(period) or period<=0:
+            raise ValueError("Periodo de loop inválido")
+        if enabled:
+            length=(float(new_duration) if new_duration is not None
+                    else float(clip["duration"]))
+            if not math.isfinite(length) or not period<=length<=1200.:
+                raise ValueError("El loop debe durar entre un ciclo y 20 minutos")
+        else:
+            length=min(float(clip["duration"]),period)
+        if bool(clip.get("loop_enabled",False))==bool(enabled) and abs(
+                clip["duration"]-length)<1e-8:return False
+        old=deepcopy(self.state)
+        clip["loop_period"]=period
+        clip["loop_enabled"]=bool(enabled)
+        clip["duration"]=length
+        clip["fade_in"]=min(float(clip.get("fade_in",0.)),length)
+        clip["fade_out"]=min(float(clip.get("fade_out",0.)),length)
+        return self.commit(old)
+
+    def set_clip_loop_duration(self,id,duration):
+        """Duración por segundos sin ningún paso de cuantización musical."""
+        _,clip=self.clip(id)
+        if not clip.get("loop_enabled",False):
+            raise ValueError("Activa primero el modo loop del clip")
+        new=float(duration)
+        period=float(clip["loop_period"])
+        if not math.isfinite(new) or not period<=new<=1200.:
+            raise ValueError("La duración debe ser de 1 ciclo a 20 minutos")
+        if abs(new-float(clip["duration"]))<1e-6:return False
+        old=deepcopy(self.state)
+        clip["duration"]=round(new,6)
         return self.commit(old)
 
     def edit_clip(self,id,*,beat=None,offset=None,duration=None,track_id=None,
@@ -348,7 +587,10 @@ class CompositorSession:
         if fade_out is not None:c["fade_out"]=float(fade_out)
         # Recortar SOLO el segmento del archivo original; no extenderlo.
         _,full=probe(self.file_for(c))
-        if (c["offset"]+c["duration"]>full+.01 or
+        source_time=(c["offset"]+(
+            float(c.get("loop_period",c["duration"])) if
+            c.get("loop_enabled",False) else c["duration"]))
+        if (source_time>full+.01 or
                 not math.isfinite(c["gain"]) or not 0<=c["gain"]<=4 or
                 not all(math.isfinite(c[k]) and 0<=c[k]<=c["duration"]
                         for k in ("fade_in","fade_out"))):
@@ -358,6 +600,8 @@ class CompositorSession:
 
     def split(self,id,beat):
         t,c=self.clip(id)
+        if c.get("loop_enabled",False):
+            raise ValueError("Desactiva el modo loop antes de dividir el clip")
         beats_per_second=self.state["bpm"]/60.
         relative=(float(beat)-c["beat"])/beats_per_second
         if not .02<relative<c["duration"]-.02:
@@ -468,7 +712,7 @@ class CompositorSession:
                     track={"id":uuid.uuid4().hex,"name":f"{kind.upper()} {number:02}",
                            "type":kind,"mute":False,"solo":False,
                            "volume":1.,"pan":0.,"clips":[]}
-                    self.state["tracks"].append(track)
+                    self._append_track(track)
                 clip=deepcopy(original)
                 clip["id"]=uuid.uuid4().hex
                 clip["beat"]=max(0.,float(at_beat)+float(original["beat"])-start)
@@ -528,3 +772,19 @@ class CompositorSession:
         bpm=self.state["bpm"]
         return max((c["beat"]*60/bpm+c["duration"]
                     for t in self.state["tracks"] for c in t["clips"]),default=0.)
+
+
+# V466: keep all editor transactions atomic even if validation fails before commit().
+def _atomic_edit(fn):
+    from functools import wraps
+    @wraps(fn)
+    def wrapped(self,*args,**kwargs):
+        old=deepcopy(self.state)
+        undo=list(self.undo_stack);redo=list(self.redo_stack)
+        try:return fn(self,*args,**kwargs)
+        except Exception:
+            self.state=old;self.undo_stack=undo;self.redo_stack=redo
+            raise
+    return wrapped
+for _name in ("update_track","set_all_track_mix","edit_clip","add","paste_clip_data","clone_clip","clone_clips","repeat_as_loop"):
+    setattr(CompositorSession,_name,_atomic_edit(getattr(CompositorSession,_name)))

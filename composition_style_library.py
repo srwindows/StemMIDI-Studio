@@ -1,7 +1,7 @@
 """Catálogo de estilos rítmicos ORIGINALES del generador StemMIDI.
 
 No son grabaciones ni modelos aprendidos de artistas. Son plantillas
-originales de ataques, síncopa y acentos, reutilizables sin disco externo.
+originales de ataques, síncopa y acentos, reutilizables sin disco GM.
 16 posiciones normalizadas por compás; patrones A/B y vuelta de frase.
 Su propósito es condicionar acordes y melodía, NO generar batería/audio.
 """
@@ -143,7 +143,11 @@ _GROUPS={
   ("Afrobeat","afrobeat"),("Highlife","afrobeat")],
 }
 
+from composition_style_presets import register_symbolic_aliases
+register_symbolic_aliases(_GROUPS)
+
 def _register():
+    from genre_rhythm_trained import profile_for_label
     output={}
     for group,choices in _GROUPS.items():
         for index,(label,family) in enumerate(choices):
@@ -197,7 +201,8 @@ def _register():
                 "accents":bars[0]["accents"],"bar_profiles":bars,
                 "density":float(sum(b["density"] for b in bars)/4),
                 "bars":4,"source":"original_composer_pattern",
-                "has_drum_channel":False}
+                "has_drum_channel":False,
+                "learned_rhythm":profile_for_label(label,family)}
     return output
 
 @lru_cache(maxsize=1)

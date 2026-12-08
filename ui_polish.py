@@ -25,7 +25,7 @@ class ComboPolisher(QObject):
         return False
 
     def eventFilter(self,obj,event):
-        if event.type()==QEvent.Show and self._belongs(obj):
+        if event.type()==QEvent.Show and isinstance(obj,(QSlider,QLineEdit,QComboBox,QPushButton)) and self._belongs(obj):
             if isinstance(obj,QSlider):self.apply_slider(obj)
             elif isinstance(obj,QLineEdit):self.apply_path(obj)
             elif isinstance(obj,QComboBox):self.apply_one(obj)
@@ -44,6 +44,19 @@ class ComboPolisher(QObject):
         if (not c or not c.isWidgetType() or self._belongs_to_browser(c)
             or c.property('preserveComboWidth')):return
         try:
+            model=c.model()
+            if getattr(c,"_stem_width_model",None) is not model:
+                c._stem_width_model=model
+                c._stem_width_dirty=True
+                def invalidate(*_,combo=c):combo._stem_width_dirty=True
+                for signal in (model.rowsInserted,model.rowsRemoved,model.modelReset,model.dataChanged):
+                    signal.connect(invalidate)
+            signature=(c.font().toString(),c.count())
+            if (not getattr(c,"_stem_width_dirty",True) and
+                    getattr(c,"_stem_width_signature",None)==signature and
+                    c.maximumWidth()==getattr(c,"_stem_width_value",None)):
+                if not c.toolTip() and c.currentText():c.setToolTip(c.currentText())
+                return
             metric=QFontMetrics(c.font())
             texts=[c.itemText(i) for i in range(min(c.count(),220))]
             widest=max((metric.horizontalAdvance(t) for t in texts),default=90)
@@ -55,7 +68,9 @@ class ComboPolisher(QObject):
             c.setMinimumWidth(0)
             if not c.toolTip() and c.currentText():
                 c.setToolTip(c.currentText())
-            c.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+            if c.sizeAdjustPolicy()!=QComboBox.AdjustToContents:
+                c.setSizeAdjustPolicy(QComboBox.AdjustToContents)
+            c._stem_width_signature=signature;c._stem_width_value=size;c._stem_width_dirty=False
             if id(c) not in self._wired:
                 self._wired.add(id(c))
                 c.currentIndexChanged.connect(lambda index,combo=c:self.apply_one(combo))

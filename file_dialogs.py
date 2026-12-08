@@ -27,7 +27,7 @@ class MediaPreviewDialog(QDialog):
     def __init__(self,path,parent=None):
         super().__init__(parent)
         if parent is not None and parent.window().windowFlags() & Qt.WindowStaysOnTopHint:
-            self.setWindowFlag(Qt.WindowStaysOnTopHint,True)
+            self.setWindowFlag(Qt.WindowStaysOnTopHint,False)
         self.setWindowTitle("Escuchar antes de seleccionar · "+Path(path).name)
         self.setMinimumWidth(760)
         self.resize(880,315)
@@ -75,7 +75,11 @@ def _audition_one(path,parent):
 def _studio_picker(parent,caption,initial,filter_text,kind):
     """Punto único: explorador rediseñado, no QFileDialog del sistema."""
     from studio_file_browser import open_browser
-    return open_browser(parent,caption,initial,filter_text,kind)
+    from route_memory import start,remember
+    initial=start(caption,filter_text,kind,initial)
+    chosen,selected_filter=open_browser(parent,caption,initial,filter_text,kind)
+    if chosen:remember(caption,filter_text,kind,chosen)
+    return chosen,selected_filter
 
 
 def get_open_file_name(parent=None,caption="",directory="",filter_text="",*args,**kwargs):

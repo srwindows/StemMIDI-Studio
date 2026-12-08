@@ -1,4 +1,4 @@
-"""Perfiles rítmicos agregados de 56 bases MIDI de percusión GM del usuario.
+"""Perfiles rítmicos agregados de 56 bases rítmicas MIDI privadas del usuario.
 
 No contiene canciones, patrones MIDI originales ni golpes individuales.
 Las carpetas dieron las etiquetas: no es un clasificador de género validado,
@@ -6,26 +6,23 @@ ni un modelo de melodía/acordes condicionado por etiquetas verificadas.
 """
 from functools import lru_cache
 import json
-from pathlib import Path
-from studio_paths import resource_root
+from studio_paths import resource_root, external_music_model
 
 _FILENAME="genre_rhythm_trained_gm_v1.json"
 
 @lru_cache(maxsize=1)
 def load():
-    # El proceso congelado usa resource_root; Python-IA ejecuta workers
-    # desde Resources/workers y necesita resolver el directorio superior.
-    roots=(resource_root(__file__),Path(__file__).resolve().parent.parent)
-    for root in roots:
-        try:
-            data=json.loads((root/_FILENAME).read_text(encoding="utf8"))
-        except (OSError,ValueError,TypeError):
-            continue
-        if (data.get("type")=="stemmidi_aggregated_gm_genre_rhythm_v1"
-              and data.get("notes_or_events_embedded") is False
-              and data.get("source_files_analyzed",0)>=50):
-            return data.get("genres",{})
-    return {}
+    try:
+        path=external_music_model(__file__,_FILENAME)
+        if not path.is_file():path=resource_root(__file__)/_FILENAME
+        data=json.loads(path.read_text(encoding="utf8"))
+    except (OSError,ValueError,TypeError):
+        return {}
+    if (data.get("type")!="stemmidi_aggregated_gm_genre_rhythm_v1"
+         or data.get("notes_or_events_embedded") is not False
+         or data.get("source_files_analyzed",0)<50):
+        return {}
+    return data.get("genres",{})
 
 def profile_for_label(label,family):
     """Asociación explícita entre etiqueta visible y ritmo agregado disponible."""

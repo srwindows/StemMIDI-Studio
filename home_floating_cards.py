@@ -475,7 +475,6 @@ class CardManager(QObject):
         # El mismo panel vive en la pestaña avanzada hasta que el usuario
         # abre el candado. Trasladarlo, jamás crear una segunda instancia.
         bridge=getattr(self,'advanced_parity_bridges',{}).get(card)
-        if bridge is not None:bridge.to_floating()
         original_index=source.indexOf(card)
         placeholder=QFrame(card.parentWidget() if free else self.home.page)
         placeholder.setObjectName("floatingPlaceholder")
@@ -517,18 +516,6 @@ class CardManager(QObject):
             heading.addWidget(close_button)
             close_button.clicked.connect(floatwin.close)
             floatwin.mixer_close_button=close_button
-        card.setParent(floatwin.frame)
-        floatwin.body.addWidget(card,1)
-        card.setMinimumSize(0,0)
-        card.setMaximumSize(16777215,16777215)
-        card.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Expanding)
-        card.setProperty("expandedCard",True)
-        card.style().unpolish(card)
-        card.style().polish(card)
-        card.lock_button.setIcon(lock_icon(True))
-        card.lock_button.setToolTip("Bloquear · devolver este módulo a su posición original")
-        for button in card.findChildren(QPushButton):
-            button.setCursor(Qt.PointingHandCursor)
         if card is self.home.mix_card:
             # Tema neón exclusivo del mezclador, sin alterar las otras 11 tarjetas.
             neon_style = """
@@ -563,10 +550,26 @@ class CardManager(QObject):
                 halo.setColor(QColor(15,235,255,176))
         else:
             floatwin.setStyleSheet(FLOAT_STYLE)
+        card.setUpdatesEnabled(False)
+        card.hide()
+        card.setParent(floatwin.frame)
+        floatwin.body.addWidget(card,1)
+        card.setMinimumSize(0,0)
+        card.setMaximumSize(16777215,16777215)
+        card.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Expanding)
+        card.setProperty("expandedCard",True)
+        card.style().unpolish(card)
+        card.style().polish(card)
+        card.lock_button.setIcon(lock_icon(True))
+        card.lock_button.setToolTip("Bloquear · devolver este módulo a su posición original")
+        for button in card.findChildren(QPushButton):
+            button.setCursor(Qt.PointingHandCursor)
         if card is self.home.mon_card:
             # Restaurar Formato y Calidad originales al ampliar. El botón
             # de laboratorio se oculta porque ya existe el panel avanzado.
             self.home.monitor_format_panel.show()
+        # Move the advanced controls directly into the final native window.
+        if bridge is not None:bridge.to_floating()
         # El popup no debe seguir siendo hijo gráfico de Inicio.
         self._native_floating_popups(card)
         large=card in (self.home.mon_card,self.home.midi_card,
@@ -652,6 +655,7 @@ class CardManager(QObject):
             floatwin.resize(floatwin.width(),min(desired,screen.height()-28))
             floatwin.move(screen.center()-QPoint(floatwin.width()//2,floatwin.height()//2))
             strip.show()
+        card.setUpdatesEnabled(True)
 
     def _native_floating_popups(self,card):
         """Soltar los popup Qt de la QGraphicsScene de Inicio al separar
@@ -694,6 +698,9 @@ class CardManager(QObject):
             if dlg is not None:dlg.hide()
         window=self.windows.pop(card)
         window._redocking=True
+        window.hide()
+        card.setUpdatesEnabled(False)
+        card.hide()
         close_button=getattr(window,'mixer_close_button',None)
         if close_button is not None:
             heading=card.layout().itemAt(0).layout()
@@ -712,7 +719,7 @@ class CardManager(QObject):
         source,placeholder,minimum,maximum,policy,idx=self.originals.pop(card)
         strip=getattr(window,"float_transport",None)
         if strip is not None:
-            strip.cleanup()
+            strip.cleanup(dispose=True)
             holder=strip.parentWidget()
             if holder is not None and holder.layout() is not None:
                 holder.layout().removeWidget(strip)
@@ -732,6 +739,8 @@ class CardManager(QObject):
             # Evitar compresión/solapamientos al volver al candado cerrado.
             self.home.monitor_format_panel.hide()
             self.home.audio_lab_button.hide()
+        bridge=getattr(self,'advanced_parity_bridges',{}).get(card)
+        if bridge is not None:bridge.to_tab()
         window.body.removeWidget(card)
         workspace=getattr(self.home,"home_workspace",None)
         in_free=(workspace is not None and workspace.is_free
@@ -754,8 +763,6 @@ class CardManager(QObject):
         card.lock_button.setIcon(lock_icon(False))
         card.lock_button.setToolTip("Desbloquear · ampliar y separar este módulo")
         card.show()
-        bridge=getattr(self,'advanced_parity_bridges',{}).get(card)
-        if bridge is not None:bridge.to_tab()
         if in_free and workspace is not None:
             workspace._arrange()
             workspace._sync_controls()
@@ -763,6 +770,7 @@ class CardManager(QObject):
             self.home.wave.setMinimumHeight(41)
             self.docked_wave_transport.show()
         for button in self._mini_buttons.get(card,()):button.show()
+        card.setUpdatesEnabled(True)
         window.hide()
         window.deleteLater()
 

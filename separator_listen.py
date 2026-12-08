@@ -217,7 +217,7 @@ class SeparatorListen(QObject):
         return self.live.seek(position_ms)
 
     def _analyze(self,path):
-        """Analizar RMS PCM real por intervalos de 100 ms, solo cuando se escucha."""
+        """Analizar picos PCM reales por intervalos de 100 ms, solo cuando se escucha."""
         path=Path(path)
         try:key=(str(path.resolve()),path.stat().st_size,path.stat().st_mtime_ns)
         except OSError:return
@@ -226,23 +226,29 @@ class SeparatorListen(QObject):
         def work():
             process=None
             try:
+                from audio_import import probe_audio
+                from compositor_session import native_audio_tool
+                info=probe_audio(key[0])
+                rate=max(1,int(info["rate"]))
+                block=max(1,round(rate/10))*8
+                # Conservar transitorios a frecuencia original y el último bloque.
                 process=subprocess.Popen([
-                    "ffmpeg","-nostdin","-hide_banner","-loglevel","error",
+                    native_audio_tool("ffmpeg"),"-nostdin","-hide_banner","-loglevel","error",
                     "-i",key[0],"-map","0:a:0","-t","1800",
-                    "-ac","2","-ar","12000","-f","f32le","pipe:1"],
+                    "-ac","2","-f","f32le","pipe:1"],
                     stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
                 with self._meter_lock:self._meter_processes.add(process)
                 while not self._meter_stop.is_set():
-                    chunk=process.stdout.read(9600)
-                    if len(chunk)!=9600:break
+                    chunk=process.stdout.read(block)
+                    if not chunk:break
+                    chunk=chunk[:len(chunk)//8*8]
+                    if not chunk:break
                     floats=array.array("f")
                     floats.frombytes(chunk)
                     if sys.byteorder!="little":floats.byteswap()
-                    l=sum(x*x for x in floats[0::2])
-                    r=sum(x*x for x in floats[1::2])
                     self._levels[key].append((
-                        min(1.,math.sqrt(l/1200)),
-                        min(1.,math.sqrt(r/1200))))
+                        max((abs(x) for x in floats[0::2]),default=0.),
+                        max((abs(x) for x in floats[1::2]),default=0.)))
             except (OSError,ValueError):pass
             finally:
                 if process is not None:

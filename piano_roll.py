@@ -9,12 +9,14 @@ import file_dialogs
 
 import copy
 import math
+import bisect
+import time
 from datetime import datetime
 from pathlib import Path
 
 import mido
-from PySide6.QtCore import Qt, QRectF, QPointF, Signal, QTimer
-from PySide6.QtGui import QColor, QBrush, QPen, QPainter, QKeySequence, QShortcut
+from PySide6.QtCore import Qt, QRectF, QPointF, Signal, QTimer, QSignalBlocker
+from PySide6.QtGui import QColor, QBrush, QPen, QPainter, QPainterPath, QKeySequence, QShortcut, QLinearGradient, QTransform
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame, QGraphicsItem,
     QGraphicsRectItem, QGraphicsScene, QGraphicsSimpleTextItem, QGraphicsView,
@@ -29,7 +31,7 @@ import json
 
 LOW, HIGH = 21, 108
 KEY_WIDTH = 108
-RULER = 28
+RULER = 36
 ROW_HEIGHT = 23
 BEAT_WIDTH = 96
 GRID_COLORS = ("#12212f", "#1a2b39")
@@ -164,8 +166,8 @@ class TimelineSlider(QSlider):
         if event.button()==Qt.LeftButton and self.width()>1:
             ratio=max(0.,min(1.,event.position().x()/self.width()))
             self.setValue(round(self.minimum()+ratio*(self.maximum()-self.minimum())))
-            self.sliderMoved.emit(self.value())
             self.sliderPressed.emit()
+            self.sliderMoved.emit(self.value())
             event.accept()
             return
         super().mousePressEvent(event)
@@ -203,14 +205,136 @@ class NoteBox(QGraphicsRectItem):
         self._start=None
         self._original=None
         self._changed=False
+        self._curve_active=False
+        self._curve_points=[]
+        self._curve_preview=None
+        self._curve_cache={}
+
+    # R41 PROFESSIONAL PIANO ROLL: polished MIDI notes, no matrix cells.
+    def paint(self,painter,option,widget=None):
+        rect=self.rect()
+        if rect.width()<=0 or rect.height()<=0:return
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing,True)
+        active=self.index in self.editor.selected_indices
+        base=QColor("#f0b657" if active else "#31bdb0")
+        highlight=base.lighter(138)
+        low=base.darker(125)
+        shape=QRectF(rect.x()+.4,rect.y()+.4,
+                     max(.6,rect.width()-.8),max(.4,rect.height()-.8))
+        radius=max(.4,min(3.5,shape.height()*.25,shape.width()*.24))
+        gradient=QLinearGradient(shape.topLeft(),shape.bottomLeft())
+        gradient.setColorAt(0.,highlight)
+        gradient.setColorAt(.24,base)
+        gradient.setColorAt(1.,low)
+        painter.setBrush(QBrush(gradient))
+        painter.setPen(QPen(QColor("#cceef0" if active else "#194b59"),.8))
+        painter.drawRoundedRect(shape,radius,radius)
+        # Bisel de lectura para que se distingan duración y contorno.
+        if shape.height()>=5.5 and shape.width()>=9:
+            painter.setPen(QPen(QColor(255,255,255,74),.8))
+            painter.drawLine(QPointF(shape.left()+2,shape.top()+1.4),
+                             QPointF(shape.right()-2,shape.top()+1.4))
+            painter.setPen(QPen(QColor(0,0,0,65),1))
+            painter.drawLine(QPointF(shape.left()+2,shape.bottom()-1),
+                             QPointF(shape.right()-2,shape.bottom()-1))
+        if shape.width()>=52 and shape.height()>=14:
+            painter.setPen(QColor("#062831" if not active else "#4a2a0a"))
+            font=painter.font()
+            font.setPixelSize(max(8,min(11,int(shape.height()*.61))))
+            font.setBold(True)
+            painter.setFont(font)
+            note=self.editor.current_notes[self.index]
+            painter.drawText(shape.adjusted(6,0,-4,0),
+                             Qt.AlignLeft|Qt.AlignVCenter,note_name(note["pitch"]))
+        if shape.width()>=24 and shape.height()>=12:
+            painter.setPen(QPen(QColor(255,255,255,105),1))
+            x=shape.right()-4
+            painter.drawLine(QPointF(x,shape.center().y()-3),
+                             QPointF(x,shape.center().y()+3))
+        # The expression curve lives INSIDE the note, on the exact MIDI
+        # timeline: editable for solo notes or an entire selection.
+        if (active and shape.width()>=10 and shape.height()>=5 and
+                len(self.editor.selected_indices)<=96):
+            from piano_roll_note_curves import note_curve_points,MODE_INFO
+            mode=getattr(self.editor,"note_curve_mode","modulation")
+            if mode not in self._curve_cache:
+                self._curve_cache[mode]=note_curve_points(
+                    self.editor,self.index,mode)
+            draft=(getattr(self.editor,"_draft_curve_points",None)
+                   if getattr(self.editor,"_draft_curve_mode",None)==mode
+                   else None)
+            samples=(self._curve_preview if self._curve_preview is not None
+                     else draft if draft is not None
+                     else self._curve_cache[mode])
+            if not samples and self.editor.tool_mode in ("curve","pointer"):
+                neutral=MODE_INFO.get(mode,("",64))[1]
+                samples=[(0.,neutral),(1.,neutral)]
+            if samples:
+                curve=QPainterPath()
+                for i,(u,value) in enumerate(samples):
+                    x=shape.left()+1+max(0.,min(1.,u))*max(1.,shape.width()-2)
+                    y=shape.bottom()-1-max(0.,min(127.,value))/127*max(1.,shape.height()-2)
+                    if i==0:curve.moveTo(x,y)
+                    else:curve.lineTo(x,y)
+                painter.setClipRect(shape)
+                painter.setPen(QPen(QColor("#fff3a0"),1.6))
+                painter.setBrush(Qt.NoBrush)
+                painter.drawPath(curve)
+        painter.restore()
+
+    def contextMenuEvent(self,event):
+        """Delegate context menu to the real Piano Roll view.
+
+        Qt routes a right-click on a QGraphicsItem to the ITEM first.
+        If the item does not explicitly delegate, the view's context
+        menu is never shown. Never delete a MIDI note on right-click.
+        """
+        self.editor.view.open_note_context_menu(
+            self.editor.view.mapFromScene(event.scenePos()),
+            event.screenPos())
+        event.accept()
 
     def hoverMoveEvent(self,event):
+        if self.editor.tool_mode=="curve":
+            self.setCursor(Qt.CrossCursor)
+            event.accept()
+            return
         near_right=(self.rect().width()>=18 and
                     event.pos().x()>self.rect().right()-min(12,self.rect().width()*.24))
         self.setCursor(Qt.SizeHorCursor if near_right else Qt.OpenHandCursor)
         super().hoverMoveEvent(event)
 
+    def _append_curve_point(self,scene_pos):
+        r=self.rect()
+        fraction=max(0.,min(1.,(scene_pos.x()-r.left())/max(.0001,r.width())))
+        level=max(0.,min(127.,127*(r.bottom()-scene_pos.y())/max(1.,r.height())))
+        if not self._curve_points or (abs(fraction-self._curve_points[-1][0])>.003
+               or abs(level-self._curve_points[-1][1])>1):
+            self._curve_points.append((fraction,level))
+            self._curve_preview=sorted(self._curve_points)
+            self.update()
+
     def mousePressEvent(self,event):
+        if event.button()==Qt.LeftButton and self.editor.tool_mode=="curve":
+            additive=bool(event.modifiers() & (Qt.ControlModifier|Qt.ShiftModifier))
+            if additive:
+                # Ctrl/Shift-click changes selection ONLY. No accidental
+                # CC/pitch event when composing a multi-note selection.
+                self.editor.select_note(self.index,additive=True)
+                event.accept()
+                return
+            elif self.index not in self.editor.selected_indices:
+                self.editor.select_note(self.index)
+            if self.index not in self.editor.selected_indices:
+                event.accept()
+                return
+            self._curve_active=True
+            self._curve_points=[]
+            self._curve_preview=[]
+            self._append_curve_point(event.scenePos())
+            event.accept()
+            return
         if event.button()==Qt.LeftButton:
             additive=bool(event.modifiers() & (Qt.ControlModifier|Qt.ShiftModifier))
             # Arrastrar una nota ya incluida en un grupo conserva TODA
@@ -237,6 +361,10 @@ class NoteBox(QGraphicsRectItem):
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self,event):
+        if self._curve_active:
+            self._append_curve_point(event.scenePos())
+            event.accept()
+            return
         if not self._point or not self._action:
             super().mouseMoveEvent(event)
             return
@@ -267,6 +395,23 @@ class NoteBox(QGraphicsRectItem):
         event.accept()
 
     def mouseReleaseEvent(self,event):
+        if self._curve_active and event.button()==Qt.LeftButton:
+            self._append_curve_point(event.scenePos())
+            points=list(self._curve_points)
+            self._curve_active=False
+            self._curve_preview=None
+            self._curve_points=[]
+            from piano_roll_note_curves import apply_note_curve
+            try:
+                apply_note_curve(self.editor,
+                    self.editor.selected_indices,
+                    self.editor.note_curve_mode,points)
+            except ValueError as exc:
+                QMessageBox.warning(self.editor,
+                    "No se puede aislar esta curva MIDI",str(exc))
+                self.update()
+            event.accept()
+            return
         if self._action and self._original and self._changed:
             if self._action=="resize":
                 note=copy.deepcopy(self._original)
@@ -288,51 +433,211 @@ class NoteBox(QGraphicsRectItem):
         event.accept()
 
 
+from selection_edge_scroll import SelectionEdgeScroll
+
+
 class RollView(QGraphicsView):
     def __init__(self,editor):
         super().__init__()
         self.editor=editor
+        self._selection_edges=SelectionEdgeScroll(self, KEY_WIDTH, RULER)
         self.setRenderHint(QPainter.Antialiasing,True)
+        self.setBackgroundBrush(QColor("#0c1420"))
         self.setDragMode(QGraphicsView.NoDrag)
         self.setViewportUpdateMode(QGraphicsView.BoundingRectViewportUpdate)
         self.setMouseTracking(True)
+        self.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         self._pan_start=None
         self._scrub_active=False
-        self.setDragMode(QGraphicsView.RubberBandDrag)
+        self._cycle_drag=None
+        self._cycle_anchor_tick=0
+        self._cycle_before=None
+        self._cycle_moved=False
+        self._painting=False
+        self._paint_origin=None
+        self._paint_preview=None
+        self._paint_note=None
+        self._paint_last_position=None
+        self._edge_paint_timer=QTimer(self)
+        self._edge_paint_timer.setInterval(25)
+        self._edge_paint_timer.timeout.connect(self._paint_edge_scroll)
+        self.setDragMode(QGraphicsView.NoDrag)
+
+    def drawBackground(self,painter,rect):
+        """R41 PROFESSIONAL PIANO ROLL: subdued DAW lanes and beats.
+
+        Horizontal semitones use dark, low-contrast rows; octave separators
+        and measures are visible. Scale-aware lines avoid a matrix effect
+        and repeated QGraphicsItems during zoom.
+        """
+        painter.save()
+        painter.setClipRect(rect)
+        painter.fillRect(rect,QColor("#0c1420"))
+        e=self.editor
+        if e.row_px<=0 or e.beat_px<=0:
+            painter.restore()
+            return
+        left=max(float(KEY_WIDTH),rect.left())
+        right=rect.right()
+        top=max(float(RULER),rect.top())
+        bottom=rect.bottom()
+        if right<=left or bottom<=top:
+            painter.restore()
+            return
+        # White/black-key lanes, with a discreet C row and octave boundary.
+        high=min(e._display_high,e.y_to_pitch(top)+1)
+        low=max(e._display_low,e.y_to_pitch(bottom)-1)
+        for pitch in range(high,low-1,-1):
+            y=e.pitch_y(pitch)
+            if y+e.row_px<top or y>bottom:continue
+            is_black=pitch%12 in (1,3,6,8,10)
+            is_c=(pitch%12==0)
+            color=("#1b2b3a" if is_c else
+                   "#111b28" if is_black else "#172331")
+            painter.fillRect(QRectF(left,y,right-left,e.row_px),QColor(color))
+            if is_c:
+                painter.setPen(QPen(QColor("#365775"),1.2))
+                painter.drawLine(QPointF(left,y),QPointF(right,y))
+            elif e.row_px>=11 and pitch%12==5:
+                painter.setPen(QPen(QColor("#293d52"),.7))
+                painter.drawLine(QPointF(left,y),QPointF(right,y))
+            elif e.row_px>=17:
+                painter.setPen(QPen(QColor("#203042"),.45))
+                painter.drawLine(QPointF(left,y),QPointF(right,y))
+        # Vertical separators use four visual weights: bar / beat /
+        # subdivisions, without filled grid cells.
+        tpb=max(1,e.ticks_per_beat)
+        first=max(0,int(e.x_to_tick(left)//tpb)-1)
+        end=max(first+1,int(e.x_to_tick(right)//tpb)+2)
+        # Evitar postes cada pocos píxeles: el zoom general debe
+        # seguir pareciendo una línea temporal, no una matriz.
+        step=max(1,e.grid_beat_step(end-first,minimum_px=48))
+        start=(first//step)*step
+        bar_ticks=e.measure_ticks()
+        for beat in range(start,end+1,step):
+            x=e.tick_x(beat*tpb)
+            if x<left-2 or x>right+2:continue
+            is_bar=(beat*tpb)%bar_ticks==0
+            pen=QPen(QColor("#446486" if is_bar else "#2a4157"),
+                     1.35 if is_bar else .8)
+            painter.setPen(pen)
+            painter.drawLine(QPointF(x,top),QPointF(x,bottom))
+        # Real meter boundaries may fall BETWEEN quarter-note grid lines:
+        # 7/8 is 3.5 quarters, not a hard-coded four-quarter bar.
+        first_bar=max(0,int(e.x_to_tick(left)//bar_ticks)-1)
+        last_bar=min(first_bar+1200,
+                     int(e.x_to_tick(right)//bar_ticks)+2)
+        painter.setPen(QPen(QColor("#5a91b4"),1.3))
+        for bar in range(first_bar,last_bar+1):
+            x=e.tick_x(bar*bar_ticks)
+            if left-2<=x<=right+2:
+                painter.drawLine(QPointF(x,top),QPointF(x,bottom))
+        if e.beat_px>=45 and e.quant_ticks:
+            div=max(1,tpb//e.quant_ticks)
+            if div>1 and e.beat_px/div>=12:
+                painter.setPen(QPen(QColor("#233446"),.55))
+                for beat in range(first,end+1):
+                    for sub in range(1,min(17,div)):
+                        x=e.tick_x(beat*tpb+sub*e.quant_ticks)
+                        if left<=x<=right:
+                            painter.drawLine(QPointF(x,top),QPointF(x,bottom))
+        # Ghost-note index is built ONCE on edit/redraw, not reconstructed
+        # on each 60 Hz video frame. Binary search to the visible measures.
+        if (getattr(e,"show_ghost_notes",False)
+              or getattr(e,"_fit_entire_midi",False)):
+            # Fit shows the notes of EVERY track in this MIDI file.
+            # Ordinary editing still honors the Fantasmas toggle.
+            minimum=e.x_to_tick(left)
+            maximum=e.x_to_tick(right)
+            painter.setPen(QPen(QColor(192,218,239,75),.5))
+            painter.setBrush(QBrush(QColor(170,204,230,66)))
+            rendered=0
+            # In complete-song fit render every other-track note too.
+            # The normal editor retains its frame limit for large projects.
+            limit=(float("inf") if e._fit_entire_midi else 850)
+            for _track_id,starts,events,max_len in e._ghost_cache:
+                index=bisect.bisect_left(starts,max(0,minimum-max_len))
+                for note in events[index:]:
+                    if note["start"]>maximum:break
+                    if note["end"]<minimum:continue
+                    x=e.tick_x(note["start"])
+                    w=max(2.,e.delta_x(note["end"]-note["start"]))
+                    y=e.pitch_y(note["pitch"])+e.note_offset()
+                    painter.drawRoundedRect(
+                        QRectF(x,y,w,e.note_height()),1.8,1.8)
+                    rendered+=1
+                    if rendered>=limit:break
+                if rendered>=limit:break
+        painter.restore()
 
     def contextMenuEvent(self,event):
-        """Las mismas operaciones MIDI en el editor completo y el flotante."""
+        self.open_note_context_menu(event.pos(),event.globalPos())
+        event.accept()
+
+    def open_note_context_menu(self,view_pos,global_pos):
+        """Show the menu; actions connect to commands independently of exec."""
+        menu=self.build_note_context_menu(view_pos)
+        if menu is not None:
+            menu.exec(global_pos)
+
+    def build_note_context_menu(self,view_pos):
+        """Build testable, connected right-click actions for selected notes."""
+        from piano_roll_note_properties import show_note_properties
         editor=self.editor
-        if editor.midi is None:
-            event.ignore()
-            return
-        hit=self.itemAt(event.pos())
+        if not editor.midi:return None
+        hit=self.itemAt(view_pos)
         while hit is not None and not isinstance(hit,NoteBox):
             hit=hit.parentItem()
         if isinstance(hit,NoteBox) and hit.index not in editor.selected_indices:
             editor.select_note(hit.index)
         keys=editor.context_note_keys()
-        point=self.mapToScene(event.pos())
+        point=self.mapToScene(view_pos)
         paste_tick=editor.snap_tick(editor.x_to_tick(point.x()))
         menu=QMenu(self)
-        copy_action=menu.addAction("Copiar")
-        paste_action=menu.addAction("Pegar")
-        delete_action=menu.addAction("Eliminar")
+        active=bool(keys)
+        edit=menu.addAction(
+            "Propiedades de nota…" if len(keys)<=1
+            else f"Editar {len(keys)} notas seleccionadas…")
+        edit.setEnabled(active)
+        edit.triggered.connect(lambda _=False:show_note_properties(editor,self))
+        menu.addSeparator()
+        undo=menu.addAction("Deshacer	⌘Z")
+        undo.setEnabled(bool(editor.history))
+        undo.triggered.connect(editor.undo)
+        redo=menu.addAction("Rehacer	⇧⌘Z")
+        redo.setEnabled(bool(editor.future))
+        redo.triggered.connect(editor.redo)
+        menu.addSeparator()
+        copy_action=menu.addAction("Copiar notas")
+        cut_action=menu.addAction("Cortar notas")
+        paste_action=menu.addAction("Pegar aquí, desde el cursor")
+        duplicate_action=menu.addAction("Duplicar selección aquí")
+        delete_action=menu.addAction("Eliminar selección")
         menu.addSeparator()
         measure_action=menu.addAction("Ajustar al inicio del compás")
-        for action in (copy_action,delete_action,measure_action):
-            action.setEnabled(bool(keys))
+        select_all=menu.addAction("Seleccionar todas las notas")
+        for action in (copy_action,cut_action,duplicate_action,
+                       delete_action,measure_action):
+            action.setEnabled(active)
         paste_action.setEnabled(bool(getattr(editor,"_context_clipboard",None)))
-        chosen=menu.exec(event.globalPos())
-        if chosen==copy_action:
-            editor.context_copy_notes(keys)
-        elif chosen==paste_action:
-            editor.context_paste_notes(paste_tick)
-        elif chosen==delete_action:
-            editor.context_delete_notes(keys)
-        elif chosen==measure_action:
-            editor.context_align_to_measure(keys)
-        event.accept()
+        copy_action.triggered.connect(
+            lambda _=False:editor.context_copy_notes(keys))
+        def cut():
+            if editor.context_copy_notes(keys):
+                editor.context_delete_notes(keys)
+        cut_action.triggered.connect(cut)
+        paste_action.triggered.connect(
+            lambda _=False:editor.context_paste_notes(paste_tick))
+        def duplicate():
+            if editor.context_copy_notes(keys):
+                editor.context_paste_notes(paste_tick)
+        duplicate_action.triggered.connect(duplicate)
+        delete_action.triggered.connect(
+            lambda _=False:editor.context_delete_notes(keys))
+        measure_action.triggered.connect(
+            lambda _=False:editor.context_align_to_measure(keys))
+        select_all.triggered.connect(editor.select_all_notes)
+        return menu
 
     def wheelEvent(self,event):
         """Editor completo: scroll bidimensional real de trackpad Qt6.
@@ -340,6 +645,7 @@ class RollView(QGraphicsView):
         La vista principal y el editor flotante deben coincidir: horizontal
         mueve la canción, vertical recorre las teclas, sin mezclar ejes.
         """
+        self.editor.pause_follow_for_navigation()
         pixel=event.pixelDelta()
         angle=event.angleDelta()
         dx=(float(pixel.x()) if pixel.x() else
@@ -376,7 +682,67 @@ class RollView(QGraphicsView):
             bar.setValue(bar.value()-round(dy))
         event.accept()
 
+    def _paint_edge_scroll(self):
+        if not self._painting or self._paint_last_position is None:
+            self._edge_paint_timer.stop()
+            return
+        x=self._paint_last_position.x()
+        width=self.viewport().width()
+        scrollbar=self.horizontalScrollBar()
+        step=max(1,round(self.editor.beat_px*.32))
+        if x>=width-25:
+            scrollbar.setValue(min(scrollbar.maximum(),scrollbar.value()+step))
+        elif x<25:
+            scrollbar.setValue(max(scrollbar.minimum(),scrollbar.value()-step))
+        else:
+            return
+        self._update_painted_note(self._paint_last_position)
+
+    def _update_painted_note(self,position):
+        if not self._painting or self._paint_note is None:
+            return
+        e=self.editor
+        self._paint_last_position=position
+        origin=int(self._paint_origin)
+        x=self.mapToScene(position).x()
+        snap=e.snap_tick(e.x_to_tick(x))
+        step=max(1,e.quant_ticks or e.ticks_per_beat)
+        if snap>=origin:
+            start,end=origin,max(origin+step,snap)
+        else:
+            start,end=max(0,snap),max(origin+step,origin)
+        self._paint_note["start"]=start
+        self._paint_note["end"]=end
+        if self._paint_preview is not None:
+            self._paint_preview.setRect(QRectF(
+                e.tick_x(start),e.pitch_y(self._paint_note["pitch"])+e.note_offset(),
+                max(2.5,e.delta_x(end-start)),e.note_height()))
+
+    def _finish_painting(self,position):
+        if not self._painting:
+            return
+        self._update_painted_note(position)
+        result=dict(self._paint_note) if self._paint_note else None
+        if self._paint_preview is not None:
+            self.scene().removeItem(self._paint_preview)
+            self._paint_preview=None
+        self._paint_note=None
+        self._paint_origin=None
+        self._painting=False
+        self._paint_last_position=None
+        self._edge_paint_timer.stop()
+        if result is not None:
+            self.editor.add_note(result)
+
     def mouseMoveEvent(self,event):
+        if self._cycle_drag is not None:
+            self._move_cycle_drag(event.pos())
+            event.accept()
+            return
+        if self._painting:
+            self._update_painted_note(event.pos())
+            event.accept()
+            return
         if self._scrub_active:
             self.editor.seek_tick(self.editor.x_to_tick(self.mapToScene(event.pos()).x()))
             event.accept()
@@ -389,8 +755,18 @@ class RollView(QGraphicsView):
             event.accept()
             return
         super().mouseMoveEvent(event)
+        self._selection_edges.move(event)
 
     def mouseReleaseEvent(self,event):
+        self._selection_edges.end()
+        if self._cycle_drag is not None and event.button()==Qt.LeftButton:
+            self._end_cycle_drag(event.pos())
+            event.accept()
+            return
+        if self._painting and event.button()==Qt.LeftButton:
+            self._finish_painting(event.pos())
+            event.accept()
+            return
         if event.button()==Qt.LeftButton and self._scrub_active:
             self._scrub_active=False
             self.editor.seek_tick(self.editor.x_to_tick(self.mapToScene(event.pos()).x()))
@@ -411,62 +787,196 @@ class RollView(QGraphicsView):
         left=bounds.left()
         top=bounds.top()
         painter.save()
-        for pitch in range(LOW,HIGH+1):
+        # Render nativo vectorial, con bisel, profundidad y reflejos.
+        # Se adapta a cualquier alto de semitono sin pixmaps ni Blender.
+        for pitch in range(editor._display_low,editor._display_high+1):
             y=editor.pitch_y(pitch)
-            if y+editor.row_px<bounds.top() or y>bounds.bottom():continue
+            h=editor.row_px
+            if y+h<bounds.top() or y>bounds.bottom():continue
             black=pitch%12 in (1,3,6,8,10)
-            painter.setPen(QPen(QColor("#081623"),1.2))
-            painter.setBrush(QBrush(QColor("#061929")))
-            painter.drawRect(QRectF(left,y,KEY_WIDTH-1,editor.row_px))
-            painter.setBrush(QBrush(QColor("#162e40" if black else "#e4eef3")))
-            width=KEY_WIDTH-33 if black else KEY_WIDTH-4
-            offset=min(1.0,editor.row_px*.15)
-            painter.drawRoundedRect(
-                QRectF(left+1,y+offset,width,max(.35,editor.row_px-2*offset)),
-                min(2.,editor.row_px*.16),min(2.,editor.row_px*.16))
-            painter.setPen(QPen(QColor("#416077" if black else "#ffffff"),1))
-            if editor.row_px>=7:
-                painter.drawLine(QPointF(left+4,y+2),QPointF(left+width-4,y+2))
-            if editor.row_px>=15 and pitch%12 in (0,5,9):
-                painter.setPen(QColor("#aed4ed" if black else "#233747"))
-                painter.drawText(QRectF(left+10,y+2,width-14,editor.row_px-4),
-                                 Qt.AlignLeft|Qt.AlignVCenter,note_name(pitch))
+            keyw=KEY_WIDTH-(27 if black else 2)
+            # Fondo y sombra: la tecla llega hasta la rejilla, sin margen.
+            painter.setPen(Qt.NoPen)
+            painter.setBrush(QColor("#05111e"))
+            painter.drawRect(QRectF(left,y,KEY_WIDTH,h))
+            base=QRectF(left+1,y+.35,max(1.,keyw-1),max(.4,h-.7))
+            grad=QLinearGradient(base.left(),base.top(),base.left(),base.bottom())
+            if black:
+                stops=((0.,"#667786"),(.13,"#344957"),(.44,"#142432"),
+                       (.83,"#0b131d"),(1.,"#040b12"))
+            else:
+                stops=((0.,"#ffffff"),(.18,"#eef5f8"),(.68,"#d1e1e9"),
+                       (.90,"#a9bdc8"),(1.,"#7c929e"))
+            for at,color in stops:grad.setColorAt(at,QColor(color))
+            painter.setBrush(grad)
+            painter.setPen(QPen(QColor("#071827" if black else "#708998"),.7))
+            painter.drawRoundedRect(base,min(2.5,h*.18),min(2.5,h*.18))
+            if h>=4:
+                painter.setPen(QPen(QColor("#a3c3d5" if black else "#ffffff"),.8))
+                painter.drawLine(QPointF(left+3,y+1.5),
+                                 QPointF(left+keyw-4,y+1.5))
+                painter.setPen(QPen(QColor("#04101a" if black else "#637f90"),.9))
+                painter.drawLine(QPointF(left+keyw-1,y+2),
+                                 QPointF(left+keyw-1,y+h-1))
+            if black:
+                painter.setPen(Qt.NoPen)
+                painter.setBrush(QColor(0,0,0,105))
+                painter.drawRect(QRectF(left+keyw,y+1,5,max(.5,h-2)))
+            if h>=14 and pitch%12 in (0,5,9):
+                painter.setPen(QColor("#183240"))
+                painter.drawText(QRectF(left+8,y+1,keyw-14,h-2),
+                                 Qt.AlignRight|Qt.AlignVCenter,note_name(pitch))
+        painter.setPen(QPen(QColor("#50aee0"),1))
+        painter.drawLine(QPointF(left+KEY_WIDTH-1,bounds.top()),
+                         QPointF(left+KEY_WIDTH-1,bounds.bottom()))
         ruler_y=max(0,top)
         painter.setPen(QPen(QColor("#465e72"),1))
         painter.setBrush(QBrush(QColor("#263b4a")))
         painter.drawRect(QRectF(left+KEY_WIDTH-1,ruler_y,
                                 bounds.width()-KEY_WIDTH,RULER))
-        start=max(0,int(editor.x_to_tick(left+KEY_WIDTH)//editor.ticks_per_beat))
-        finish=int(editor.x_to_tick(bounds.right())//editor.ticks_per_beat)+2
-        step=editor.grid_beat_step(max(0,finish-start),minimum_px=14)
-        label_step=step
-        while editor.beat_px*label_step<55:
+        # R95 · Banda de ciclo profesional (como la barra naranja de Logic).
+        # Se pinta sobre la MISMA regla, pero en los primeros 15 píxeles;
+        # la escala de compases permanece visible debajo.
+        cycle_y=ruler_y+2
+        clip_left=left+KEY_WIDTH
+        clip_right=bounds.right()
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#0a1d31"))
+        painter.drawRect(QRectF(clip_left,cycle_y,
+                                max(0.,clip_right-clip_left),14))
+        cycle_start=editor.tick_x(editor.loop_start_tick)
+        cycle_end=editor.tick_x(editor.loop_end_tick)
+        region_left=max(clip_left,cycle_start)
+        region_right=min(clip_right,cycle_end)
+        if region_right>region_left:
+            active=editor.loop_toggle.isChecked()
+            fill=QColor("#fbbf39" if active else "#aa7139")
+            painter.setPen(QPen(QColor("#ffe4a1" if active else "#b7966c"),.9))
+            painter.setBrush(fill)
+            painter.drawRoundedRect(QRectF(
+                region_left,cycle_y+1,region_right-region_left,12),2,2)
+            # Agarraderas independientes para estirar inicio y final.
+            for edge in (cycle_start,cycle_end):
+                if clip_left<=edge<=clip_right:
+                    painter.setPen(QPen(QColor("#fff6d7"),2.2))
+                    painter.drawLine(QPointF(edge,cycle_y+1),
+                                     QPointF(edge,cycle_y+12))
+            if region_right-region_left>=90:
+                painter.setPen(QColor("#28211c"))
+                bar_size=editor.measure_ticks()
+                title=("↻  %d — %d"%(
+                    editor.loop_start_tick//bar_size+1,
+                    editor.loop_end_tick//bar_size+1))
+                painter.drawText(QRectF(region_left+8,cycle_y,
+                              region_right-region_left-16,14),
+                              Qt.AlignCenter,title)
+        bar_ticks=editor.measure_ticks()
+        start_bar=max(0,int(editor.x_to_tick(left+KEY_WIDTH)//bar_ticks))
+        end_bar=int(editor.x_to_tick(bounds.right())//bar_ticks)+2
+        label_step=1
+        while editor.delta_x(bar_ticks*label_step)<56:
             label_step*=2
-        label_step=max(4,label_step)
-        for beat in range((start//step)*step,finish,step):
-            x=editor.tick_x(beat*editor.ticks_per_beat)
+        for number in range((start_bar//label_step)*label_step,
+                            end_bar,label_step):
+            x=editor.tick_x(number*bar_ticks)
+            if x<left+KEY_WIDTH-1 or x>bounds.right()+2:continue
             painter.setPen(QPen(QColor("#8ea8b8"),1))
             painter.drawLine(x,ruler_y+RULER-7,x,ruler_y+RULER)
-            if beat%label_step==0:
-                painter.setPen(QColor("#ebf4f7"))
-                painter.drawText(QRectF(x+3,ruler_y+2,45,16),str(beat//4+1))
+            painter.setPen(QColor("#ebf4f7"))
+            painter.drawText(QRectF(x+3,ruler_y+18,45,15),str(number+1))
         if editor._playhead:
             cursorx=editor._playhead.line().x1()
             painter.setPen(QPen(QColor("#ffc95a"),2))
             painter.drawLine(cursorx,ruler_y,cursorx,ruler_y+RULER)
         painter.restore()
 
+    def _cycle_zone(self,view_pos):
+        """Zona superior naranja fija al viewport; scroll horizontal permitido."""
+        return (view_pos.x()>=KEY_WIDTH and 2<=view_pos.y()<=19)
+
+    def _cycle_snap(self,scene_x):
+        bar=self.editor.measure_ticks()
+        tick=self.editor.x_to_tick(scene_x)
+        return max(0,round(tick/bar)*bar)
+
+    def _begin_cycle_drag(self,view_pos):
+        editor=self.editor
+        editor.pause_follow_for_navigation()
+        scene_x=self.mapToScene(view_pos).x()
+        tick=self._cycle_snap(scene_x)
+        start,end=editor.loop_start_tick,editor.loop_end_tick
+        px_start=editor.tick_x(start)
+        px_end=editor.tick_x(end)
+        near_start=abs(scene_x-px_start)<=11
+        near_end=abs(scene_x-px_end)<=11
+        self._cycle_anchor_tick=tick
+        self._cycle_before=(start,end)
+        self._cycle_moved=False
+        if near_start:
+            self._cycle_drag='start'
+        elif near_end:
+            self._cycle_drag='end'
+        elif start<tick<end:
+            self._cycle_drag='move'
+        else:
+            self._cycle_drag='create'
+            editor.set_loop_range(tick,tick+editor.measure_ticks(),activate=True)
+        self.setCursor(Qt.SizeHorCursor)
+        self.viewport().update()
+
+    def _move_cycle_drag(self,view_pos):
+        if self._cycle_drag is None:return
+        editor=self.editor
+        tick=self._cycle_snap(self.mapToScene(view_pos).x())
+        bar=editor.measure_ticks()
+        initial_start,initial_end=self._cycle_before
+        if tick!=self._cycle_anchor_tick:
+            self._cycle_moved=True
+        mode=self._cycle_drag
+        if mode=='start':
+            editor.set_loop_range(min(tick,initial_end-bar),initial_end)
+        elif mode=='end':
+            editor.set_loop_range(initial_start,max(initial_start+bar,tick))
+        elif mode=='move':
+            difference=tick-self._cycle_anchor_tick
+            difference=max(-initial_start,difference)
+            editor.set_loop_range(initial_start+difference,initial_end+difference)
+        else:
+            editor.set_loop_range(min(self._cycle_anchor_tick,tick),
+                                  max(self._cycle_anchor_tick,tick)+bar)
+        self.viewport().update()
+
+    def _end_cycle_drag(self,view_pos):
+        if self._cycle_drag is None:return
+        self._move_cycle_drag(view_pos)
+        self._cycle_drag=None
+        self.unsetCursor()
+        self.viewport().update()
+
     def mouseDoubleClickEvent(self,event):
         pos=self.mapToScene(event.pos())
         if event.button()==Qt.LeftButton and pos.x()>=KEY_WIDTH and pos.y()>=RULER:
-            note=self.editor.note_from_point(pos)
-            self.editor.add_note(note)
+            hit=self.itemAt(event.pos())
+            if isinstance(hit,NoteBox):
+                # A professional roll opens the note inspector on a double
+                # click; it must NOT overlay a duplicate MIDI note.
+                self.editor.select_note(hit.index)
+                from piano_roll_note_properties import show_note_properties
+                show_note_properties(self.editor,self)
+            elif self.editor.tool_mode=="pencil":
+                note=self.editor.note_from_point(pos)
+                self.editor.add_note(note)
             event.accept()
             return
         super().mouseDoubleClickEvent(event)
 
     def mousePressEvent(self,event):
+        if event.button()==Qt.LeftButton and self._cycle_zone(event.pos()):
+            self._begin_cycle_drag(event.pos())
+            event.accept()
+            return
         if event.button()==Qt.MiddleButton:
+            self.editor.pause_follow_for_navigation()
             self._pan_start=event.pos()
             self.setCursor(Qt.ClosedHandCursor)
             event.accept()
@@ -476,19 +986,48 @@ class RollView(QGraphicsView):
         if (event.button()==Qt.LeftButton
                 and pos.y()<max(0,visible.top())+RULER
                 and pos.x()>=visible.left()+KEY_WIDTH):
+            self.editor.pause_follow_for_navigation()
             self._scrub_active=True
             self.editor.seek_tick(self.editor.x_to_tick(pos.x()))
             event.accept()
             return
+        if (event.button()==Qt.LeftButton
+                and self.editor.tool_mode in ("pointer","select","curve")
+                and pos.x()>=KEY_WIDTH and pos.y()>=RULER):
+            item=self.scene().itemAt(pos,self.transform())
+            # A regular note item always wins. Clicking a background ghost
+            # switches to that track and selects its real editable NoteBox.
+            if not isinstance(item,NoteBox):
+                if self.editor.select_other_track_note_at(pos):
+                    event.accept()
+                    return
         if (event.button()==Qt.LeftButton and self.editor.tool_mode=="pencil"
             and pos.x()>=KEY_WIDTH and pos.y()>=RULER):
             hit=self.scene().itemAt(pos,self.transform())
             if not isinstance(hit,NoteBox):
-                self.editor.add_note(self.editor.note_from_point(pos))
+                self.editor.pause_follow_for_navigation()
+                self._paint_origin=self.editor.snap_tick(
+                    self.editor.x_to_tick(pos.x()))
+                self._paint_note=self.editor.note_from_point(pos)
+                self._paint_note["start"]=self._paint_origin
+                self._paint_note["end"]=self._paint_origin+max(
+                    1,self.editor.quant_ticks or self.editor.ticks_per_beat)
+                r=QRectF(self.editor.tick_x(self._paint_origin),
+                    self.editor.pitch_y(self._paint_note["pitch"])+self.editor.note_offset(),
+                    max(2.5,self.editor.delta_x(
+                        self._paint_note["end"]-self._paint_origin)),
+                    self.editor.note_height())
+                self._paint_preview=self.scene().addRect(
+                    r,QPen(QColor("#fff0ac"),1.6),QBrush(QColor(83,222,200,180)))
+                self._paint_preview.setZValue(35)
+                self._painting=True
+                self._paint_last_position=event.pos()
+                self._edge_paint_timer.start()
                 event.accept()
                 return
-        if event.button()==Qt.RightButton or (
-                event.button()==Qt.LeftButton and self.editor.tool_mode=="erase"):
+        # Right button always opens the context menu. Erasing requires
+        # the active eraser tool and a LEFT click, never a right click.
+        if event.button()==Qt.LeftButton and self.editor.tool_mode=="erase":
             pos=self.mapToScene(event.pos())
             hit=self.scene().itemAt(pos,self.transform())
             if isinstance(hit,NoteBox):
@@ -496,6 +1035,9 @@ class RollView(QGraphicsView):
                 event.accept()
                 return
         super().mousePressEvent(event)
+        self._selection_edges.begin(event)
+        if self._selection_edges.active:
+            self.editor.pause_follow_for_navigation()
 
 
 class PianoRollDialog(QDialog):
@@ -514,12 +1056,19 @@ class PianoRollDialog(QDialog):
         self.track_index=0
         self.selected_index=None
         self.selected_indices=set()
-        self.tool_mode="select"
+        self.tool_mode="pointer"
+        self.note_curve_mode="modulation"
         self._syncing_selection=False
         self._scrubbing_time=False
         self._manual_stop=False
+        # R95: sección de ciclo independiente del scroll y del zoom.
+        # Se expresa siempre en ticks MIDI absolutos, no en píxeles.
+        self.loop_start_tick=0
+        self.loop_end_tick=4*480*4
+        self._loop_last_restart=0.0
         self.history=[]
         self.future=[]
+        self._edit_revision=0
         self.dirty=False
         self.beat_px=float(BEAT_WIDTH)
         self.row_px=float(ROW_HEIGHT)
@@ -528,13 +1077,106 @@ class PianoRollDialog(QDialog):
         self._playhead=None
         self._pending_seek_ms=None
         self._cursor_timer=QTimer(self)
-        self._cursor_timer.setInterval(80)
+        # MIDI transport visible at about 40 FPS instead of stuttering at 12 FPS.
+        self._cursor_timer.setTimerType(Qt.PreciseTimer)
+        # Display refresh at ~60 Hz; synthesis and MIDI scheduling use
+        # their independent clocks. Never derive musical ticks from frames.
+        self._cursor_timer.setInterval(16)
+        self._last_transport_ui_ms=0.0
+        self._last_transport_playing=None
+        self._ghost_cache=()
         self._cursor_timer.timeout.connect(self.update_playhead)
+        self._auto_follow_scrolling=False
+        # Manual navigation may interrupt tracking for the CURRENT playback
+        # only. It must never overwrite the user's stored follow preference.
+        self._follow_suspended=False
+        # Manual scrolling is temporary, not a permanent stop to playback
+        # tracking. A drag or wheel event postpones reattachment only while
+        # the user is navigating.
+        self._follow_resume_at=0.0
+        self._follow_rejoining=False
+        # Preserve the user's horizontal navigation offset while playback
+        # continues to move the timeline. The marker may remain offscreen.
+        self._follow_manual_offset=0.0
+        self._fit_view_locked=False
+        self._fit_entire_midi=False
+        self._display_low=LOW
+        self._display_high=HIGH
         self.create_ui()
+        # QGraphicsView rounds scrollbars to whole pixels. At a wide zoom
+        # this makes a 120 BPM roll jump only 20 times per second.
+        self.view.setTransformationAnchor(QGraphicsView.NoAnchor)
+        self.follow_cursor.toggled.connect(self._on_follow_setting_changed)
+        # A manual scrollbar movement must NEVER be overridden by the
+        # playback follow loop, even while the MIDI keeps sounding.
+        for scrollbar in (self.view.horizontalScrollBar(),
+                          self.view.verticalScrollBar()):
+            # Qt also changes scrollbar values internally during zoom,
+            # scene resize and focus restoration. valueChanged is NOT a
+            # reliable indication of user intent. actionTriggered and
+            # sliderPressed correspond to actual UI navigation.
+            scrollbar.sliderPressed.connect(self.pause_follow_for_navigation)
+            scrollbar.sliderReleased.connect(self._release_follow_navigation)
+            scrollbar.actionTriggered.connect(
+                lambda _action:self.pause_follow_for_navigation())
         self._cursor_timer.start()
         self.load_view_settings()
         if file_path:
             self.open_midi(file_path)
+
+    def current_meter(self):
+        """Time signature in MIDI meta track: the same meter used by REC."""
+        for track in self.tracks:
+            for tick,msg in track.get("other",()):
+                if tick==0 and msg.type=="time_signature":
+                    return (int(msg.numerator),int(msg.denominator))
+        return (4,4)
+
+    def measure_ticks(self):
+        num,den=self.current_meter()
+        return max(1,int(round(self.ticks_per_beat*4*num/den)))
+
+    def _loop_enabled_changed(self,enabled):
+        """Ciclo naranja sin alterar el MIDI original ni los eventos."""
+        if enabled and (self.loop_end_tick<=self.loop_start_tick):
+            self.loop_end_tick=self.loop_start_tick+self.measure_ticks()
+        self.loop_toggle.setToolTip(
+            "Bucle %s · compases %d a %d. Arrastra sobre la banda naranja "
+            "o mueve sus extremos; el desplazamiento horizontal no modifica "
+            "los límites musicales."%(
+                "activo" if enabled else "inactivo",
+                1+self.loop_start_tick//self.measure_ticks(),
+                1+self.loop_end_tick//self.measure_ticks()))
+        self.view.viewport().update()
+
+    def set_loop_range(self,start_tick,end_tick,activate=True):
+        """Límites [inicio,fin) en ticks MIDI, con al menos un compás."""
+        bar=self.measure_ticks()
+        start=max(0,int(start_tick))
+        end=max(start+bar,int(end_tick))
+        changed=(start!=self.loop_start_tick or end!=self.loop_end_tick)
+        self.loop_start_tick=start
+        self.loop_end_tick=end
+        if activate and not self.loop_toggle.isChecked():
+            self.loop_toggle.setChecked(True)
+        self._loop_enabled_changed(self.loop_toggle.isChecked())
+        if changed:
+            # La barra se repinta de inmediato sin reconstruir notas/escena.
+            self.view.viewport().update()
+
+    def _maybe_repeat_loop(self,tick,playing):
+        """Rebote del transporte en el límite EXACTO del rango elegido."""
+        if (not playing or not self.midi or self._manual_stop or
+                not self.loop_toggle.isChecked()):
+            return False
+        if tick<self.loop_end_tick:
+            return False
+        now=time.monotonic()
+        if now-self._loop_last_restart<.10:
+            return False
+        self._loop_last_restart=now
+        self.seek_tick(self.loop_start_tick)
+        return True
 
     @property
     def current_notes(self):
@@ -557,10 +1199,11 @@ class PianoRollDialog(QDialog):
         return round(x*self.ticks_per_beat/self.beat_px)
 
     def pitch_y(self,pitch):
-        return RULER+(HIGH-pitch)*self.row_px
+        return RULER+(self._display_high-pitch)*self.row_px
 
     def y_to_pitch(self,y):
-        return max(LOW,min(HIGH,HIGH-math.floor((y-RULER)/self.row_px)))
+        return max(self._display_low,min(self._display_high,
+                   self._display_high-math.floor((y-RULER)/self.row_px)))
 
     @staticmethod
     def _to_slider(value,low,high,steps=1200):
@@ -658,7 +1301,7 @@ class PianoRollDialog(QDialog):
                               lambda:self.seek_tick(0))
         self.rewind=tbutton("◀◀","Retroceder una negra",
                            lambda:self.step_transport(-1))
-        self.play_roll=tbutton("▶ Play","Reproducir o reanudar (Espacio)",
+        self.play_roll=tbutton("▶ Reproducir","Reproducir o reanudar (Espacio)",
                                self.preview_play,True)
         self.pause_roll=tbutton("Ⅱ","Pausar / continuar",self.pause_toggle)
         self.stop_roll=tbutton("■","Detener y volver a cero",self.preview_stop)
@@ -667,7 +1310,11 @@ class PianoRollDialog(QDialog):
         self.to_end=tbutton("▶|","Ir al final",
                            lambda:self.seek_tick(self.last_tick()))
         self.loop_toggle=QCheckBox("↻ Bucle")
-        self.loop_toggle.setToolTip("Repetir reproducción al final del MIDI")
+        self.loop_toggle.setToolTip(
+            "Repetir exclusivamente la zona naranja de la regla de compases. "
+            "Arrastra en la franja naranja para marcar el bucle; "
+            "tira de los extremos para cambiar sus límites.")
+        self.loop_toggle.toggled.connect(self._loop_enabled_changed)
         transport.addWidget(self.loop_toggle)
         self.follow_cursor=QCheckBox("Seguir cursor")
         self.follow_cursor.setChecked(True)
@@ -691,8 +1338,8 @@ class PianoRollDialog(QDialog):
         self.bar_position.setMinimumWidth(66)
         timeline.addWidget(self.bar_position)
         root.addLayout(timeline)
-        self.fit_roll=QPushButton("⤢ Encajar pista completa")
-        self.fit_roll.setToolTip("Ajustar ambos zooms a todas las notas del MIDI")
+        self.fit_roll=QPushButton("⤢ Encajar vista completa")
+        self.fit_roll.setToolTip("Mostrar todas las pistas, todas las notas y todos los compases del archivo MIDI")
         self.fit_roll.clicked.connect(self.fit_notes)
 
         controls=QHBoxLayout()
@@ -728,10 +1375,15 @@ class PianoRollDialog(QDialog):
         controls.addSpacing(10)
         controls.addWidget(QLabel("Herramienta"))
         self.tool=QComboBox()
-        self.tool.addItem("▧ Seleccionar / marco","select")
-        self.tool.addItem("✎ Dibujar nota","pencil")
+        self.tool.addItem("↖ Puntero / mover y estirar","pointer")
+        self.tool.addItem("▧ Seleccionar con marco","select")
+        self.tool.addItem("✎ Pintar nota · arrastrar duración","pencil")
         self.tool.addItem("⌫ Borrar nota","erase")
-        self.tool.setToolTip("Selección individual, múltiple o dibujo con un clic")
+        self.tool.addItem("〰 Curvas dentro de la nota","curve")
+        self.tool.setToolTip(
+           "Puntero: mover, seleccionar y cambiar duración desde el borde. "
+           "Pintar: clic para una nota corta; arrastra hasta el compás deseado. "
+           "Curva: dibujar modulación, afinación y expresión dentro de las notas.")
         self.tool.currentIndexChanged.connect(self.change_tool)
         controls.addWidget(self.tool)
         self.select_all_btn=QPushButton("Seleccionar todo")
@@ -876,10 +1528,6 @@ class PianoRollDialog(QDialog):
         self.view.setScene(self.scene)
         self.scene.selectionChanged.connect(self.sync_scene_selection)
         c_layout.addWidget(self.view,1)
-        tip=QLabel("Clic: seleccionar · Ctrl/Mayús+clic: varias · Arrastrar marco: seleccionar · Lápiz: crear nota con un clic · Ctrl+rueda: zoom H · Alt+rueda: zoom V · Encajar pista: vista completa · Doble clic: crear nota · Arrastrar: mover · Borde derecho: duración · Supr: borrar · Ctrl+Z/Y: deshacer/rehacer")
-        tip.setObjectName("muted")
-        tip.setWordWrap(True)
-        c_layout.addWidget(tip)
         split.addWidget(center)
         split.setStretchFactor(0,0)
         split.setStretchFactor(1,1)
@@ -894,7 +1542,7 @@ class PianoRollDialog(QDialog):
 
         actions=QHBoxLayout()
         self.delete_button=QPushButton("Eliminar nota")
-        self.delete_button.clicked.connect(self.delete_selected)
+        self.delete_button.clicked.connect(self.delete_selection_in_context)
         actions.addWidget(self.delete_button)
         self.copy_button=QPushButton("Copiar nota")
         self.copy_button.clicked.connect(self.copy_note)
@@ -921,10 +1569,15 @@ class PianoRollDialog(QDialog):
         QShortcut(QKeySequence.Undo,self,activated=self.undo)
         QShortcut(QKeySequence.Redo,self,activated=self.redo)
         QShortcut(QKeySequence("Ctrl+Y"),self,activated=self.redo)
-        QShortcut(QKeySequence("Delete"),self,activated=self.delete_selected)
-        QShortcut(QKeySequence("Ctrl+A"),self,activated=self.select_all_notes)
-        QShortcut(QKeySequence("N"),self,activated=lambda:self.tool.setCurrentIndex(1))
-        QShortcut(QKeySequence("V"),self,activated=lambda:self.tool.setCurrentIndex(0))
+        QShortcut(QKeySequence("Delete"),self,
+                  activated=self.delete_selection_in_context)
+        QShortcut(QKeySequence("Ctrl+A"),self,
+                  activated=self.select_all_in_context)
+        QShortcut(QKeySequence("P"),self,activated=lambda:self.set_tool_mode("pencil"))
+        QShortcut(QKeySequence("V"),self,activated=lambda:self.set_tool_mode("pointer"))
+        QShortcut(QKeySequence("S"),self,activated=lambda:self.set_tool_mode("select"))
+        QShortcut(QKeySequence("E"),self,activated=lambda:self.set_tool_mode("erase"))
+        QShortcut(QKeySequence("C"),self,activated=lambda:self.set_tool_mode("curve"))
         QShortcut(QKeySequence.Copy,self,activated=self.copy_note)
         QShortcut(QKeySequence.Paste,self,activated=self.paste_note)
         self.clipboard=None
@@ -938,6 +1591,10 @@ class PianoRollDialog(QDialog):
         self.tempo_mode.currentIndexChanged.connect(self.save_view_settings)
         self.follow_cursor.toggled.connect(self.save_view_settings)
         self.on_grid_changed()
+        # BPM de reproducción visible junto al Piano Roll. El tempo
+        # de Componer sigue siendo independiente.
+        from piano_roll_professional_tempo import install_professional_tempo
+        install_professional_tempo(self)
 
     def choose_file(self):
         path,_=file_dialogs.get_open_file_name(self,"Abrir MIDI",str(Path.home()),
@@ -960,12 +1617,24 @@ class PianoRollDialog(QDialog):
         # modificar el MIDI físico cuando el usuario pulsa Reset.
         self._initial_tracks=copy.deepcopy(tracks)
         self.midi,self.tracks=midi,tracks
+        # Al abrir otro MIDI, ciclo inicial de cuatro compases reales
+        # según su numerador/denominador (sin asumir siempre 4/4).
+        self.loop_start_tick=0
+        self.loop_end_tick=4*self.measure_ticks()
+        self._loop_last_restart=0.
+        self._fit_entire_midi=False
+        self._fit_view_locked=False
+        self._display_low=min(LOW,min((n["pitch"] for tr in tracks for n in tr["notes"]),default=LOW))
+        self._display_high=max(HIGH,max((n["pitch"] for tr in tracks for n in tr["notes"]),default=HIGH))
+        self._follow_suspended=False
+        self._follow_manual_offset=0.0
         self.current_path=Path(path).resolve()
         self._pending_seek_ms=None
         self.track_index=0
         self.selected_indices.clear()
         self.selected_index=None
         self.history.clear();self.future.clear();self.dirty=False
+        self._edit_revision+=1
         self.file_label.setText(self.current_path.name)
         self.tracks_list.blockSignals(True)
         self.tracks_list.clear()
@@ -984,9 +1653,42 @@ class PianoRollDialog(QDialog):
                            f"{self.ticks_per_beat} ticks/negra")
         # Encajar automáticamente al ABRIR, con el tamaño definitivo
         # del viewport, sin perder la posibilidad de hacer zoom manual.
-        QTimer.singleShot(0,self.fit_notes)
+        QTimer.singleShot(0,self.present_midi_edit_view)
+        self._live_seek_tick=0
         self.midiOpened.emit(str(self.current_path))
         return True
+
+    def present_midi_edit_view(self):
+        """Vista profesional de EDICIÓN al abrir, no 'ver 40 compases'.
+
+        No modifica ticks ni duración; muestra 4–8 compases con notas
+        legibles. El botón Encajar vista completa sigue realizando
+        explícitamente el encuadre de toda la canción.
+        """
+        if not self.midi or not self.tracks:return
+        notes=[n for track in self.tracks for n in track["notes"]]
+        if not notes:return
+        first=min(n["start"] for n in notes)
+        pitches=sorted(n["pitch"] for n in notes)
+        median=pitches[len(pitches)//2]
+        usable=max(250,self.view.viewport().width()-KEY_WIDTH-18)
+        # 20 negras = cinco compases en 4/4; no reducir a 3 px
+        # una nota cuando se abre una pieza de decenas de compases.
+        target_px=max(28.,min(88.,usable/20.))
+        self.set_beat_zoom(target_px,redraw=False)
+        self.set_row_zoom(19.,redraw=False)
+        self.redraw()
+        # QGraphicsView debe sincronizar el rango de desplazamiento
+        # antes de centrar las notas; sceneRect() solo no basta en Qt6.
+        self.view.setSceneRect(self.scene.sceneRect())
+        self.view.centerOn(
+            self.tick_x(first+max(0,2*self.ticks_per_beat)),
+            self.pitch_y(median))
+        # Dejar un compás de contexto y el teclado siempre cerca.
+        self.view.horizontalScrollBar().setValue(
+            max(0,round(self.tick_x(first)-KEY_WIDTH-
+                        min(self.beat_px*2,75))))
+        self.view.viewport().update()
 
     def check_discard(self):
         if not self.dirty:
@@ -1006,7 +1708,8 @@ class PianoRollDialog(QDialog):
         self.selected_indices.clear()
         self.update_selected()
         self.redraw()
-        self.focus_notes()
+        if not getattr(self,"_preserve_view_on_track_change",False):
+            self.focus_notes()
 
     def focus_notes(self):
         """Al cambiar de pista muestra sus notas, no octavas vacías."""
@@ -1049,6 +1752,10 @@ class PianoRollDialog(QDialog):
         center=self.view.mapToScene(self.view.viewport().rect().center())
         tick=self.x_to_tick(center.x())
         pitch=self.y_to_pitch(center.y())
+        vertical=self.view.verticalScrollBar().value()
+        if redraw:
+            self.pause_follow_for_navigation()
+            self.view.setTransform(QTransform())
         self.beat_px=value
         self.zoom.blockSignals(True)
         self.zoom.setValue(self._to_slider(value,.000001,300.))
@@ -1057,14 +1764,29 @@ class PianoRollDialog(QDialog):
         self.zoom_digit.setValue(value)
         self.zoom_digit.blockSignals(False)
         if redraw:
-            self.redraw()
-            self.view.centerOn(self.tick_x(tick),self.pitch_y(pitch))
+            self._fit_entire_midi=False
+            self._fit_view_locked=True
+            try:
+                self.redraw()
+                self.view.centerOn(self.tick_x(tick),self.pitch_y(pitch)+self.row_px*.5)
+            finally:
+                self._fit_view_locked=False
+            self._release_follow_navigation()
+            self.view.verticalScrollBar().setValue(vertical)
 
     def set_row_zoom(self,value,redraw=True):
         value=max(.5,min(48.,float(value)))
         center=self.view.mapToScene(self.view.viewport().rect().center())
         pitch=self.y_to_pitch(center.y())
         tick=self.x_to_tick(center.x())
+        horizontal=self.view.horizontalScrollBar().value()
+        if redraw:
+            self.pause_follow_for_navigation()
+            self.view.setTransform(QTransform())
+            # Manual vertical navigation restores every MIDI pitch, including
+            # pitches outside the previous fitted selection.
+            self._display_low=0
+            self._display_high=127
         self.row_px=value
         self.zoom_vertical.blockSignals(True)
         self.zoom_vertical.setValue(self._to_slider(value,.5,48.,1000))
@@ -1073,8 +1795,15 @@ class PianoRollDialog(QDialog):
         self.zoom_vertical_digit.setValue(value)
         self.zoom_vertical_digit.blockSignals(False)
         if redraw:
-            self.redraw()
-            self.view.centerOn(self.tick_x(tick),self.pitch_y(pitch))
+            self._fit_entire_midi=False
+            self._fit_view_locked=True
+            try:
+                self.redraw()
+                self.view.centerOn(self.tick_x(tick),self.pitch_y(pitch)+self.row_px*.5)
+            finally:
+                self._fit_view_locked=False
+            self._release_follow_navigation()
+            self.view.horizontalScrollBar().setValue(horizontal)
 
     def on_zoom(self,value):
         self.set_beat_zoom(self._from_slider(value,.000001,300.))
@@ -1082,70 +1811,73 @@ class PianoRollDialog(QDialog):
     def on_vertical_zoom(self,value):
         self.set_row_zoom(self._from_slider(value,.5,48.,1000))
 
-    def redraw(self):
+    def redraw(self, incremental=False):
+        # Cada redraw invalida los lotes anteriores; no dejar widgets
+        # obsoletos si cambia la pista, el zoom o se cierra el proyecto.
+        self._bulk_redraw_token=getattr(self,"_bulk_redraw_token",0)+1
+        _redraw_token=self._bulk_redraw_token
+        if not self.view.updatesEnabled():
+            self.view.setUpdatesEnabled(True)
+        # Cache ghost-track note boundaries only when content is edited;
+        # playback scrolling must NOT traverse 20,000 MIDI notes/frame.
+        if self.tracks:
+            cache=[]
+            for idx,track in enumerate(self.tracks):
+                if idx==self.track_index:continue
+                events=sorted(track["notes"],key=lambda n:n["start"])
+                if not events:continue
+                starts=tuple(int(note["start"]) for note in events)
+                max_len=max(int(n["end"]-n["start"]) for n in events)
+                cache.append((idx,starts,events,max_len))
+            self._ghost_cache=tuple(cache)
+        else:
+            self._ghost_cache=()
         # scene.clear() emits selectionChanged; rebuilding must not erase
         # the model selection during every edit, zoom or rerender.
         previous=self.scene.blockSignals(True)
         self.scene.clear()
+        self._playhead=None
         if not self.tracks or not self.midi:
             width=max(800,self.view.viewport().width()+2)
-            height=RULER+(HIGH-LOW+1)*self.row_px
+            height=RULER+(self._display_high-self._display_low+1)*self.row_px
             self.scene.setSceneRect(0,0,width,height)
-            for pitch in range(LOW,HIGH+1):
-                y=self.pitch_y(pitch)
-                black=pitch%12 in (1,3,6,8,10)
-                self.scene.addRect(QRectF(KEY_WIDTH,y,width-KEY_WIDTH,self.row_px),
-                    QPen(QColor("#234459"),.65),
-                    QBrush(QColor("#102437" if black else "#163047")))
-            for beat in range(0,36,self.grid_beat_step(36)):
-                x=self.tick_x(beat*self.ticks_per_beat)
-                self.scene.addLine(x,RULER,x,height,
-                    QPen(QColor("#37647c" if beat%4==0 else "#1f4057"),1))
             self.stats.setText("Sin archivo MIDI · teclado y rejilla preparados para edición")
             self._playhead=None
+            self.view.setSceneRect(self.scene.sceneRect())
             self.view.viewport().update()
             self.scene.blockSignals(previous)
             return
-        max_tick=max([self.ticks_per_beat*4]+[n["end"] for n in self.current_notes])
-        width=max(KEY_WIDTH+100,self.view.viewport().width(),
-                  self.tick_x(max_tick+self.ticks_per_beat*.1)+5)
-        height=RULER+(HIGH-LOW+1)*self.row_px
+        # Keep an editable timeline past the current end. This is essential
+        # for drawing and composing the next 4/8/12/20 bars at the marker.
+        max_tick=max([self.ticks_per_beat*4,getattr(self,"_live_seek_tick",0),
+                     self.last_tick()]
+                     +[n["end"] for n in self.current_notes])
+        if self._fit_entire_midi:
+            # A fitted overview cannot keep the edit-mode 12-bar tail:
+            # those invisible extra bars were creating horizontal scroll.
+            all_notes=[n for tr in self.tracks for n in tr.get("notes",())]
+            ends=[n["end"] for n in all_notes]
+            ends.extend(t for tr in self.tracks for t,_ in tr.get("other",()))
+            ends.extend(sum(msg.time for msg in midi_track)
+                        for midi_track in self.midi.tracks)
+            max_tick=self._overview_end_tick()
+            width=max(KEY_WIDTH+4,self.tick_x(max_tick)+3)
+        else:
+            max_tick+=self.ticks_per_beat*4*12
+            first_tick=min((n["start"] for n in self.current_notes),default=0)
+            width=max(KEY_WIDTH+100,self.view.viewport().width(),
+                      self.tick_x(max_tick+self.ticks_per_beat*.1)+5,
+                      self.tick_x(first_tick)+self.view.viewport().width()+12)
+        height=RULER+(self._display_high-self._display_low+1)*self.row_px
+        if self._fit_entire_midi:
+            # Exact viewport-sized canvas avoids inert scrollbars even when
+            # QGraphicsView reserves rounding/antialias padding.
+            width=max(width,self.view.viewport().width()-4)
+            height=max(height,self.view.viewport().height()-4)
         self.scene.setSceneRect(0,0,width,height)
-        # Piano keyboard and semitone lanes
-        for pitch in range(LOW,HIGH+1):
-            y=self.pitch_y(pitch)
-            black=pitch%12 in (1,3,6,8,10)
-            self.scene.addRect(QRectF(KEY_WIDTH,y,width-KEY_WIDTH,self.row_px),
-                QPen(QColor("#263747"),.4),QBrush(QColor("#172635" if black else "#1d3040")))
-            key=self.scene.addRect(QRectF(0,y,KEY_WIDTH-2,self.row_px),
-                QPen(QColor("#263b48"),.5),QBrush(QColor("#293946" if black else "#d8e4ea")))
-            if self.row_px>=14 and (pitch%12 in (0,5,9) or pitch==LOW):
-                label=self.scene.addSimpleText(note_name(pitch))
-                label.setBrush(QBrush(QColor("#182a34" if not black else "#e6eff2")))
-                label.setPos(7,y-1)
-                label.setScale(.8)
-        # Time ruler
-        self.scene.addRect(QRectF(KEY_WIDTH,0,width-KEY_WIDTH,RULER),
-            QPen(QColor("#435769"),.8),QBrush(QColor("#273b4a")))
-        num=max(4,int(math.ceil(max_tick/self.ticks_per_beat))+1)
-        step=self.grid_beat_step(num)
-        for beat in range(0,num,step):
-            x=self.tick_x(beat*self.ticks_per_beat)
-            self.scene.addLine(x,RULER,x,height,
-                QPen(QColor("#5a7587" if beat%4==0 else "#354c5c"),
-                     1.3 if beat%4==0 else .7))
-            if beat%4==0 and self.beat_px*step>=20:
-                mark=self.scene.addSimpleText(str(beat//4+1))
-                mark.setBrush(QBrush(QColor("#d6e6ec")))
-                mark.setPos(x+4,3)
-        if self.quant_ticks:
-            subdivisions=min(16,max(1,self.ticks_per_beat//self.quant_ticks))
-            if self.beat_px/subdivisions>=8:
-                for beat in range(0,num):
-                    for sub in range(1,subdivisions):
-                        x=self.tick_x(beat*self.ticks_per_beat+sub*self.quant_ticks)
-                        self.scene.addLine(x,RULER,x,height,QPen(QColor("#273e4f"),.5))
-        for i,n in enumerate(self.current_notes):
+        # R41: pitches / bars / subdivisions are painted once in
+        # RollView.drawBackground and RollView.drawForeground.
+        def _add_note(i,n):
             x=self.tick_x(n["start"])
             w=max(2.5,self.delta_x(n["end"]-n["start"]))
             item=NoteBox(self,i,QRectF(x,self.pitch_y(n["pitch"])+self.note_offset(),
@@ -1156,28 +1888,87 @@ class PianoRollDialog(QDialog):
                 self._syncing_selection=True
                 item.setSelected(True)
                 self._syncing_selection=False
-        self._playhead=self.scene.addLine(
-            self.tick_x(0),0,self.tick_x(0),height,
-            QPen(QColor("#ffc95a"),2))
-        self._playhead.setZValue(80)
-        self.update_playhead()
-        self.update_selected()
-        self.stats.setText(f"Pista: {self.tracks[self.track_index]['name']} · "
-                           f"{len(self.current_notes)} notas · "
-                           f"{sum(len(t['notes']) for t in self.tracks)} notas en total")
-        self.scene.blockSignals(previous)
-        # La miniatura de Inicio muestra el modelo MIDI en memoria, incluso
-        # mientras las modificaciones aún NO se han guardado en disco.
-        self.notesChanged.emit()
+
+        def _complete():
+            if self._bulk_redraw_token!=_redraw_token:return
+            blocked=self.scene.blockSignals(True)
+            try:
+                self._playhead=self.scene.addLine(
+                    self.tick_x(0),0,self.tick_x(0),height,
+                    QPen(QColor("#ffc95a"),2))
+                self._playhead.setZValue(80)
+                self.update_playhead()
+                self.update_selected()
+                self.stats.setText(
+                    f"Pista: {self.tracks[self.track_index]['name']} · "
+                    f"{len(self.current_notes)} notas · "
+                    f"{sum(len(t['notes']) for t in self.tracks)} notas en total")
+                # QGraphicsView debe actualizar los scrollbars tras el nuevo rect.
+                self.view.setSceneRect(self.scene.sceneRect())
+            finally:
+                self.scene.blockSignals(blocked)
+            # La miniatura de Inicio se alimenta del modelo MIDI en memoria.
+            self.notesChanged.emit()
+
+        # Las composiciones completas pueden insertar miles de notas.
+        # En el commit neuronal, construir objetos Qt en lotes de hasta 10 ms
+        # evita congelar audio/transporte y permite procesar otros eventos.
+        if incremental and (
+                len(self.current_notes)>200 or
+                sum(len(t["notes"]) for t in self.tracks)>400):
+            notes=tuple(enumerate(self.current_notes))
+            self.scene.blockSignals(previous)
+            self.view.setUpdatesEnabled(False)
+            self.stats.setText(
+                f"Actualizando vista del Piano Roll · {len(notes)} notas")
+            def _batch(offset):
+                if self._bulk_redraw_token!=_redraw_token:return
+                blocked=self.scene.blockSignals(True)
+                try:
+                    limit=time.perf_counter()+0.010
+                    start=offset
+                    while offset<len(notes):
+                        i,n=notes[offset]
+                        _add_note(i,n)
+                        offset+=1
+                        if offset>start and time.perf_counter()>=limit:break
+                except RuntimeError:
+                    # El usuario pudo cerrar esta vista antes del siguiente lote.
+                    return
+                finally:
+                    try:self.scene.blockSignals(blocked)
+                    except RuntimeError:pass
+                if offset<len(notes):
+                    QTimer.singleShot(1,lambda:_batch(offset))
+                else:
+                    try:_complete()
+                    finally:
+                        self.view.setUpdatesEnabled(True)
+                        self.view.viewport().update()
+            QTimer.singleShot(1,lambda:_batch(0))
+            return
+
+        for i,n in enumerate(self.current_notes):
+            _add_note(i,n)
+        try:_complete()
+        finally:self.scene.blockSignals(previous)
+
+    def set_tool_mode(self,mode):
+        index=self.tool.findData(mode)
+        if index>=0:
+            self.tool.setCurrentIndex(index)
+            self.change_tool(index)
 
     def change_tool(self,index):
-        self.tool_mode=self.tool.currentData() or "select"
+        self.tool_mode=self.tool.currentData() or "pointer"
         self.view.setDragMode(
             QGraphicsView.RubberBandDrag if self.tool_mode=="select"
             else QGraphicsView.NoDrag)
-        self.view.setCursor(Qt.CrossCursor if self.tool_mode=="pencil" else
-                            Qt.PointingHandCursor if self.tool_mode=="erase" else
-                            Qt.ArrowCursor)
+        self.view.setCursor(Qt.CrossCursor
+                if self.tool_mode in ("pencil","curve") else
+                Qt.PointingHandCursor if self.tool_mode=="erase" else
+                Qt.ArrowCursor)
+        self.view.viewport().update()
 
     def sync_scene_selection(self):
         if self._syncing_selection:return
@@ -1197,6 +1988,56 @@ class PianoRollDialog(QDialog):
         finally:
             self._syncing_selection=False
 
+    def select_other_track_note_at(self,scene_pos):
+        """Make audible ghost notes reachable without merging MIDI tracks.
+
+        Ghosts are rendered in a cached background for performance, so
+        QGraphicsScene.itemAt() cannot select them. Resolve a click against
+        the cached exact MIDI note rectangles and activate that track.
+        """
+        if not self.midi or not self.tracks:return False
+        if not (self.show_ghost_notes or self._fit_entire_midi):return False
+        x=float(scene_pos.x());y=float(scene_pos.y())
+        if x<KEY_WIDTH or y<RULER:return False
+        tick=self.x_to_tick(x)
+        tolerance=max(2.0,min(6.,self.row_px*.42))
+        best=None
+        for track_id,starts,events,max_len in self._ghost_cache:
+            first=bisect.bisect_left(starts,max(0,tick-max_len))
+            last=bisect.bisect_right(starts,tick+max(1,self.delta_to_ticks(4)))
+            for note_index in range(first,last):
+                n=events[note_index]
+                x0=self.tick_x(n["start"])
+                x1=x0+max(2.,self.delta_x(n["end"]-n["start"]))
+                yy=self.pitch_y(n["pitch"])+self.note_offset()
+                if not (x0-3<=x<=x1+3 and
+                        yy-tolerance<=y<=yy+self.note_height()+tolerance):
+                    continue
+                # The cached events are sorted; find their index in the
+                # actual notes list only for the clicked candidate.
+                original_index=next((i for i,item in
+                    enumerate(self.tracks[track_id]["notes"]) if item is n),-1)
+                if original_index<0:continue
+                score=(abs(y-(yy+self.note_height()/2)),
+                       abs(x-x0),track_id,original_index)
+                if best is None or score<best[0]:
+                    best=(score,track_id,original_index)
+        if best is None:return False
+        _,track_id,index=best
+        item=self.tracks_list.topLevelItem(track_id)
+        if item is None:return False
+        # Preserve the exact time/pitch position the user clicked.
+        # change_track() otherwise jumps to the first note on every
+        # ghost click, giving the impression that selection did not work.
+        self._preserve_view_on_track_change=True
+        try:
+            if self.track_index!=track_id:
+                self.tracks_list.setCurrentItem(item)
+            self.select_note(index)
+        finally:
+            self._preserve_view_on_track_change=False
+        return True
+
     def select_note(self,index,additive=False):
         if not 0<=index<len(self.current_notes):return
         if not additive:
@@ -1208,6 +2049,38 @@ class PianoRollDialog(QDialog):
                               else min(self.selected_indices) if self.selected_indices else None)
         self._paint_selection()
         self.update_selected()
+
+    def _event_editor_has_focus(self):
+        from PySide6.QtWidgets import QApplication
+        lane=getattr(self,"professional_expression_editor",None)
+        if lane is None:return False
+        focus=QApplication.focusWidget()
+        while focus is not None:
+            if focus is lane or focus is lane.canvas:return True
+            focus=focus.parentWidget()
+        return False
+
+    def delete_selection_in_context(self):
+        """Delete explicitly selected piano notes, not stale CC events.
+
+        The MIDI lane can retain selected controller handles after the
+        user switches to editing chords. Only prefer the event editor
+        while it genuinely owns focus and no MIDI notes are selected.
+        """
+        if any(0<=i<len(self.current_notes)
+               for i in self.selected_indices):
+            return self.delete_selected()
+        lane=getattr(self,"professional_expression_editor",None)
+        if lane is not None and (lane.selected_events
+                                  or self._event_editor_has_focus()):
+            return lane.delete_selected_events()
+        return self.delete_selected()
+
+    def select_all_in_context(self):
+        lane=getattr(self,"professional_expression_editor",None)
+        if lane is not None and self._event_editor_has_focus():
+            return lane.select_all_events()
+        return self.select_all_notes()
 
     def select_all_notes(self):
         self.selected_indices=set(range(len(self.current_notes)))
@@ -1285,14 +2158,29 @@ class PianoRollDialog(QDialog):
         self.history.append(copy.deepcopy(self.tracks))
         self.history=self.history[-80:]
         self.future.clear()
+        self._edit_revision+=1
         self.dirty=True
 
     def restore(self,data):
+        # Restore the musical state without losing the selected notes;
+        # otherwise Undo appears ineffective in the event editor.
+        previous={i for i in self.selected_indices}
+        active=self.selected_index
         self.tracks=copy.deepcopy(data)
-        self.selected_index=None
-        self.selected_indices.clear()
+        # Deshacer una generación multipista puede reducir el número de
+        # pistas: la activa ya no existe hasta reasignar su índice.
+        self.track_index=max(0,min(self.track_index,len(self.tracks)-1))
+        self._edit_revision+=1
+        count=len(self.current_notes)
+        self.selected_indices={i for i in previous if 0<=i<count}
+        self.selected_index=(active if active in self.selected_indices
+                             else min(self.selected_indices)
+                             if self.selected_indices else None)
         self.update_track_list()
         self.tempo_bpm.setValue(self.current_bpm())
+        lane=getattr(self,"professional_expression_editor",None)
+        if lane is not None:
+            lane.clear_pending()
         self.redraw()
 
     def update_track_list(self):
@@ -1320,6 +2208,10 @@ class PianoRollDialog(QDialog):
         tree.blockSignals(old)
 
     def undo(self):
+        lane=getattr(self,"professional_expression_editor",None)
+        # A drawn but not yet applied CC curve is itself an undoable gesture.
+        if lane is not None and lane.undo_staged():
+            return
         if not self.history:return
         self.future.append(copy.deepcopy(self.tracks))
         self.restore(self.history.pop())
@@ -1473,14 +2365,24 @@ class PianoRollDialog(QDialog):
         return True
 
     def delete_selected(self):
-        indexes=sorted((i for i in self.selected_indices if i<len(self.current_notes)),
-                        reverse=True)
-        if not indexes:return
+        indexes=sorted((i for i in self.selected_indices
+                        if 0<=i<len(self.current_notes)),reverse=True)
+        if not indexes:
+            self.stats.setText(
+                "Eliminar: selecciona primero las notas de la pista actual. "
+                "Para todos los acordes: Editar pista → Acordes → "
+                "Seleccionar todas las notas → Eliminar.")
+            return False
+        removed=len(indexes)
         self.snapshot()
         for index in indexes:del self.current_notes[index]
         self.selected_index=None
         self.selected_indices.clear()
         self.update_track_list();self.redraw()
+        self.stats.setText(
+            f"Eliminadas {removed} notas de {self.tracks[self.track_index]['name']}"
+            " · Deshacer disponible · guarda el MIDI para conservar el cambio.")
+        return True
 
     def edit_velocity(self,value):
         indexes=[i for i in self.selected_indices if 0<=i<len(self.current_notes)]
@@ -1595,19 +2497,20 @@ class PianoRollDialog(QDialog):
             project=getattr(workspace.main,"project_dir",None)
             if project:
                 from project_layout import module_dir
-                base=module_dir(project,"midi")
-                if base.is_dir():
-                    sources.extend((f"Guardado · {p.name}",p)
-                        for p in base.rglob("*")
-                        if p.is_file() and p.suffix.lower() in (".mid",".midi",".kar")
-                        and base.resolve() in p.resolve().parents)
+                for module in ("midi","piano_roll"):
+                    base=module_dir(project,module)
+                    if base.is_dir():
+                        sources.extend((f"Guardado · {p.name}",p)
+                            for p in base.rglob("*")
+                            if p.is_file() and p.suffix.lower() in (".mid",".midi",".kar")
+                            and base.resolve() in p.resolve().parents)
         else:
             for group,items in scan_jobs("midi")[:30]:
                 sources.extend((f"Guardado · {p.name}",p) for p in items[:75])
         if self.current_path and self.current_path.is_file():
             sources.insert(0,("MIDI abierto · "+self.current_path.name,self.current_path))
         seen=set()
-        self.midi_choice.blockSignals(True)
+        blocked=self.midi_choice.blockSignals(True)
         self.midi_choice.clear()
         for label,p in sources:
             path=str(p.resolve())
@@ -1617,35 +2520,84 @@ class PianoRollDialog(QDialog):
         if self.current_path:
             index=self.midi_choice.findData(str(self.current_path))
             if index>=0:self.midi_choice.setCurrentIndex(index)
-        self.midi_choice.blockSignals(False)
+        self.midi_choice.blockSignals(blocked)
 
     def select_midi_choice(self,index):
         path=self.midi_choice.itemData(index)
         if not path:return
+        if self.current_path and Path(path).resolve()==self.current_path:
+            return  # selecting the current file is not a new edit session
         workspace=getattr(self,"workspace",None)
         if workspace is not None:
             workspace.show_piano_roll(path)
         else:
             self.open_midi(path)
+        # A cancelled/failed file change must not leave the selector
+        # displaying a document different from the one actually loaded.
+        self.refresh_midi_list()
+
+    def _studio_live(self,prepare=False):
+        tab=getattr(self,'_studio_tab',None)
+        if tab is None or tab._floating:return None
+        if prepare:tab._ensure_composer_soundfont()
+        transport=tab._direct_transport
+        return transport.piano_live if transport is not None else None
 
     def preview_play(self):
         if not self.midi:return
+        # La pestaña usa el sintetizador SF2 en tiempo real y las notas
+        # editadas en memoria. No reproduce el MIDI antiguo guardado.
+        live=self._studio_live(prepare=True)
+        if live is not None:
+            if live.running and not live.engine.paused:return
+            # Cada pista reproduce su propio program_change MIDI. No dejar
+            # una voz de la interfaz sobreescribir los sonidos tras Deshacer.
+            live.config.program_override=None
+            live.config.override_channel=None
+            self._resume_follow_on_play()
+            resuming=bool(live.running)
+            seek=getattr(self,'_live_seek_tick',0)
+            if self.loop_toggle.isChecked() and not resuming:
+                if seek<self.loop_start_tick or seek>=self.loop_end_tick:
+                    seek=self.loop_start_tick
+            if live.play():
+                self._manual_stop=False
+                if not resuming and seek:
+                    live.seek_tick(seek)
+                self.play_roll.setText("▶ Reproducir")
+            return
         # Play no actúa como pausa; solo inicia o reanuda.
         if ((self.preview._play_process is not None or self.preview._qt_active)
              and not self.preview._paused):
             return
         self._manual_stop=False
+        self._resume_follow_on_play()
+        if self.loop_toggle.isChecked() and not self.preview._paused:
+            current=self.seconds_to_tick(self.preview._position()/1000)
+            if current<self.loop_start_tick or current>=self.loop_end_tick:
+                self.seek_tick(self.loop_start_tick)
         self.preview.play_pause()
-        self.play_roll.setText("▶ Play" if self.preview._paused else "Ⅱ Pausa")
+        self.play_roll.setText("▶ Reproducir")
 
     def pause_toggle(self):
         if not self.midi:return
+        live=self._studio_live()
+        if live is not None:
+            if live.running:
+                live.pause()
+                self.play_roll.setText("▶ Reproducir")
+            return
         if self.preview._play_process is None and not self.preview._qt_active:
             return
         self.preview.play_pause()
-        self.play_roll.setText("▶ Play" if self.preview._paused else "Ⅱ Pausa")
+        self.play_roll.setText("▶ Reproducir")
 
     def transport_toggle(self):
+        live=self._studio_live()
+        if live is not None:
+            if live.running and not live.engine.paused:self.pause_toggle()
+            else:self.preview_play()
+            return
         if ((self.preview._play_process is not None or self.preview._qt_active)
              and not self.preview._paused):
             self.pause_toggle()
@@ -1663,14 +2615,18 @@ class PianoRollDialog(QDialog):
     def restart_loop(self):
         if not self.midi or not self.loop_toggle.isChecked() or self._manual_stop:
             return
-        self.seek_tick(0)
+        self.seek_tick(self.loop_start_tick)
         self.preview_play()
 
     def preview_stop(self):
         self._manual_stop=True
+        self._resume_follow_on_play()
+        live=self._studio_live()
+        if live is not None:live.stop()
+        self._live_seek_tick=0
         self.preview.stop()
         self._pending_seek_ms=None
-        self.play_roll.setText("▶ Play")
+        self.play_roll.setText("▶ Reproducir")
         self.timeline.setValue(0)
         # Rebobinar también el viewport de la pestaña completa; Stop no
         # debe dejar al usuario en el último compás visitado.
@@ -1681,52 +2637,163 @@ class PianoRollDialog(QDialog):
         return max((n["end"] for tr in self.tracks for n in tr["notes"]),default=0)
 
     def step_transport(self,direction):
-        position=self.seconds_to_tick(self.preview._position()/1000)
-        self.seek_tick(max(0,min(self.last_tick(),
-                                 position+int(direction)*self.ticks_per_beat)))
+        live=self._studio_live()
+        position=(live.position_tick() if live is not None and live.running
+                  else getattr(self,'_live_seek_tick',0) if live is not None
+                  else self.seconds_to_tick(self.preview._position()/1000))
+        self.seek_tick(max(0,position+int(direction)*self.ticks_per_beat))
+
+    def pause_follow_for_navigation(self):
+        """Manual navigation freezes this screen until the playhead catches up."""
+        self._fit_view_locked=False
+        if not self.follow_cursor.isChecked():
+            return
+        live=self._studio_live()
+        active=(live.running if live is not None
+                else self.preview._play_process is not None or self.preview._qt_active)
+        if active and not self._auto_follow_scrolling:
+            self._follow_suspended=True
+            self._follow_resume_at=time.monotonic()+.20
+            self._follow_manual_offset=0.0
+            self.follow_cursor.setText("Seguir cursor · esperando marcador")
+
+    def _release_follow_navigation(self):
+        if self._follow_suspended:
+            self._follow_resume_at=max(
+                self._follow_resume_at,time.monotonic()+.12)
+
+    def _follow_anchor_px(self):
+        """One measure before the right edge; leave piano-key space."""
+        width=max(1,self.view.viewport().width())
+        available=max(20.,width-KEY_WIDTH-12.)
+        _,_,num,den=self.meter_position(getattr(self,"_live_seek_tick",0))
+        bar_pixels=(4*num/den)*float(self.beat_px)
+        return max(KEY_WIDTH+12.,width-max(12.,min(bar_pixels,available*.70)))
+
+    def _follow_ready_after_navigation(self,scene_x):
+        if self._fit_view_locked:
+            return False
+        if not self._follow_suspended:
+            return True
+        view=self.view
+        if (view.horizontalScrollBar().isSliderDown()
+                or view.verticalScrollBar().isSliderDown()
+                or getattr(view,"_pan_start",None) is not None
+                or getattr(view,"_scrub_active",False)
+                or self._scrubbing_time or time.monotonic()<self._follow_resume_at):
+            return False
+
+        pixel=view.mapFromScene(QPointF(float(scene_x),RULER+10)).x()
+        anchor=self._follow_anchor_px()
+        # The user scrolled FORWARD. The marker is on the left (possibly
+        # hidden), so the VIEW MUST STOP. Keep audio and marker moving until
+        # it naturally reaches the penultimate visible measure.
+        if pixel<anchor-1:
+            return False
+        # The user scrolled BACK, leaving the marker far to the right.
+        # Keep the right-hidden offset moving with playback, as before.
+        if pixel>view.viewport().width():
+            current=view.horizontalScrollBar().value()
+            self._follow_manual_offset=current-(float(scene_x)-anchor)
+        else:
+            self._follow_manual_offset=0.0
+        self._follow_suspended=False
+        self.follow_cursor.setText("Seguir cursor")
+        return True
+
+    def _on_follow_setting_changed(self,enabled):
+        self._follow_suspended=False
+        self._fit_view_locked=False
+        self._follow_resume_at=0.0
+        self._follow_manual_offset=0.0
+        self.follow_cursor.setText("Seguir cursor")
+
+    def _resume_follow_on_play(self):
+        if abs(self.view.transform().dx())>.001:
+            self.view.setTransform(QTransform())
+        self._follow_suspended=False
+        self._fit_view_locked=False
+        self._follow_resume_at=0.0
+        self._follow_manual_offset=0.0
+        self.follow_cursor.setText("Seguir cursor")
 
     def begin_scrub(self):
+        self.pause_follow_for_navigation()
         self._scrubbing_time=True
 
     def scrub_timeline(self,value):
         if not self.midi:return
-        tick=round(self.last_tick()*max(0,min(10000,int(value)))/10000)
-        self.seek_tick(tick)
+        # Progress is elapsed time, not proportional ticks: tempo maps
+        # can make equal tick intervals last different amounts of time.
+        fraction=max(0,min(10000,int(value)))/10000
+        seconds=self.tick_to_seconds(self.last_tick())*fraction
+        self.seek_tick(min(self.last_tick(),self.seconds_to_tick(seconds)))
 
     def finish_scrub(self):
         self._scrubbing_time=False
         if self.midi:self.scrub_timeline(self.timeline.value())
 
-    def fit_notes(self):
-        """Encajar TODA la pista MIDI en ambos ejes, sin tocar sus eventos.
+    def _overview_end_tick(self):
+        # Use the actual meter map, including a change of time signature.
+        beat=max(1,int(self.ticks_per_beat))
+        signatures={0:(4,4)}
+        ends=[]
+        for tr in self.tracks:
+            ends.extend(int(n["end"]) for n in tr.get("notes",()))
+            for tick,msg in tr.get("other",()):
+                ends.append(int(tick))
+                if msg.type=="time_signature":
+                    signatures[max(0,int(tick))]=(msg.numerator,msg.denominator)
+        if self.midi:
+            ends.extend(sum(int(m.time) for m in tr) for tr in self.midi.tracks)
+        last=max([1]+ends)
+        origin=max(t for t in signatures if t<last)
+        n,d=signatures[origin]
+        bar=max(1,round(beat*4*n/d))
+        final=origin+max(1,(last-origin+bar-1)//bar)*bar
+        # A meter change begins a new measure, even if the previous one
+        # was incomplete.
+        later=[t for t in signatures if origin<t]
+        return min(final,min(later)) if later else final
 
-        No se recorta a los primeros compases. Incluye desde el tiempo
-        cero hasta la última nota, y todas las alturas utilizadas.
+    def fit_notes(self):
+        """Fit all MIDI notes and complete measures, in both dimensions.
+
+        The view is a musical overview. Used pitches determine the vertical
+        range, not the default 88 keyboard rows. No 12-bar editing tail is
+        appended in overview mode. Leaving overview restores editor scroll.
         """
-        if not self.midi or not self.current_notes:
-            return
-        notes=self.current_notes
-        max_tick=max(n["end"] for n in notes)
-        lowest=min(n["pitch"] for n in notes)
-        highest=max(n["pitch"] for n in notes)
-        # Dejar un borde de seguridad para que no corte los extremos.
-        w=max(80,self.view.viewport().width()-KEY_WIDTH-18)
-        h=max(30,self.view.viewport().height()-RULER-18)
-        duration_beats=max(1.,max_tick/self.ticks_per_beat)
-        vertical_rows=max(2,highest-lowest+1+4)
-        beat_zoom=max(.000001,min(300.,w/(duration_beats+.3)))
-        row_zoom=max(.5,min(48.,h/vertical_rows))
-        self.set_beat_zoom(beat_zoom,redraw=False)
-        self.set_row_zoom(row_zoom,redraw=False)
+        if not self.midi or not self.tracks:return
+        notes=[n for tr in self.tracks for n in tr.get("notes",())]
+        beat=max(1,int(self.ticks_per_beat))
+        final_tick=self._overview_end_tick()
+        low=min((int(n["pitch"]) for n in notes),default=LOW)
+        high=max((int(n["pitch"]) for n in notes),default=HIGH)
+        # One semitone margin accommodates note labels; everything else is
+        # used to show real notes, not empty octaves outside the composition.
+        self._display_low=max(0,low-1)
+        self._display_high=min(127,high+1)
+        viewport=self.view.viewport()
+        self.pause_follow_for_navigation()
+        self.view.setTransform(QTransform())
+        available_w=max(32,viewport.width()-KEY_WIDTH-12)
+        available_h=max(24,viewport.height()-RULER-11)
+        width_beats=final_tick/beat
+        rows=self._display_high-self._display_low+1
+        target_beat=max(.000001,min(300.,available_w/max(1,width_beats)))
+        target_row=max(.5,min(48.,available_h/max(1,rows)))
+        self._fit_entire_midi=True
+        self.set_beat_zoom(target_beat,redraw=False)
+        self.set_row_zoom(target_row,redraw=False)
         self.redraw()
-        # La vista comienza en compás 1, y el área de alturas utilizada
-        # se centra verticalmente sin desperdiciar el editor.
+        self.view.setSceneRect(self.scene.sceneRect())
         self.view.horizontalScrollBar().setValue(0)
-        center_y=self.pitch_y((lowest+highest)/2)+self.row_px/2
-        current=self.view.mapToScene(self.view.viewport().rect().center())
-        self.view.centerOn(current.x(),center_y)
-        self.view.horizontalScrollBar().setValue(0)
-        self.view.viewport().update()
+        self.view.verticalScrollBar().setValue(0)
+        self._fit_view_locked=True
+        self._follow_suspended=False
+        self._follow_manual_offset=0.
+        self.follow_cursor.setText("Seguir cursor")
+        viewport.update()
         self.save_view_settings()
 
     def _tempo_events(self):
@@ -1765,7 +2832,19 @@ class PianoRollDialog(QDialog):
 
     def seek_tick(self,tick):
         if not self.midi:return
-        elapsed_ms=round(self.tick_to_seconds(tick)*1000)
+        live=self._studio_live()
+        if live is not None:
+            self._live_seek_tick=max(0,round(tick))
+            if live.running:live.seek_tick(min(self.last_tick(),self._live_seek_tick))
+            # For a future bar, extend the scene without losing the cursor.
+            if (self._live_seek_tick>self.last_tick() and self._playhead is not None
+                    and self.tick_x(self._live_seek_tick)+self.view.viewport().width()/3
+                         >self.scene.sceneRect().right()):
+                self.redraw()
+            self.update_playhead()
+            return
+        self._live_seek_tick=max(0,round(tick))
+        elapsed_ms=round(self.tick_to_seconds(self._live_seek_tick)*1000)
         self.preview._set_clock(elapsed_ms)
         if self.preview._native_qt and self.preview._qt_active:
             self.preview.player.setPosition(elapsed_ms)
@@ -1777,8 +2856,102 @@ class PianoRollDialog(QDialog):
             self.preview._start_audio(elapsed_ms)
         self.update_playhead()
 
+    def meter_position(self,tick):
+        """Actual bar/beat coordinates; a signature change begins a new bar."""
+        signatures={0:(4,4)}
+        for track in self.tracks:
+            for at,msg in track.get("other",()):
+                if msg.type=="time_signature":
+                    signatures[max(0,int(at))]=(max(1,msg.numerator),max(1,msg.denominator))
+        target=max(0,int(tick));origin=0;number=1;num,den=signatures[0]
+        for at,(n,d) in sorted(signatures.items()):
+            if at==0:continue
+            if at>target:break
+            bar=max(1,round(self.ticks_per_beat*4*num/den))
+            number+=(at-origin+bar-1)//bar
+            origin=at;num,den=n,d
+        bar=max(1,round(self.ticks_per_beat*4*num/den))
+        unit=max(1,round(self.ticks_per_beat*4/den))
+        offset=target-origin
+        return number+offset//bar,1+(offset%bar)//unit,num,den
+
+    def _update_transport_status(self,ms,duration,tick,playing):
+        """Update labels/progress at ~12 Hz, not on each video refresh."""
+        now=time.monotonic()
+        if (playing==self._last_transport_playing and
+                now-self._last_transport_ui_ms<.085):
+            return
+        self._last_transport_playing=playing
+        self._last_transport_ui_ms=now
+        self.position_label.setText(
+            f"{int(ms//60000):02d}:{int(ms//1000%60):02d} / "
+            f"{int(duration//60000):02d}:{int(duration//1000%60):02d}")
+        if not self._scrubbing_time:
+            with QSignalBlocker(self.timeline):
+                self.timeline.setValue(round(max(0,min(
+                    1,ms/max(1,duration)))*10000))
+        bar,beat,_,_=self.meter_position(tick)
+        self.bar_position.setText(f"{bar} : {beat}")
+        # Play y Pausa son botones separados; Play nunca cambia a Pausa.
+        if self.play_roll.text()!="▶ Reproducir":
+            self.play_roll.setText("▶ Reproducir")
+        self.pause_roll.setToolTip(
+            "Pausar" if playing else "Reanudar si hay una pausa")
+
+    def _set_visible_playhead(self,tick):
+        """Move only a viewport-height graphics item, avoiding full-scene
+        repaint invalidation on every position update."""
+        if self._playhead is None:return None
+        x=self.tick_x(tick)
+        visible=self.view.mapToScene(
+            self.view.viewport().rect()).boundingRect()
+        self._playhead.setLine(
+            x,max(0.,visible.top()-2.),
+            x,min(self.scene.sceneRect().bottom(),visible.bottom()+2.))
+        return x
+
     def update_playhead(self):
         if not self.midi or self._playhead is None:return
+        studio=getattr(self,"_studio_tab",None)
+        recorder=getattr(studio,"recorder",None) if studio else None
+        if recorder is not None and recorder.phase=="record":
+            tick=recorder._event_tick(time.monotonic())
+            self._live_seek_tick=tick
+            x=self._set_visible_playhead(tick)
+            ms=round(max(0.,time.monotonic()-recorder._record_clock)*1000)
+            self._update_transport_status(ms,max(ms,round(self.tick_to_seconds(
+                self.last_tick())*1000)),tick,False)
+            if x is not None:
+                self._follow_playhead_smoothly(x)
+            return
+        live=self._studio_live()
+        if live is not None:
+            active=live.running
+            # Natural end: leave the playhead at the final note, but do
+            # NOT force the viewport to snap back. Stop is a separate,
+            # explicit rewind command.
+            if (not active and self._last_transport_playing
+                    and not self._manual_stop):
+                if self.loop_toggle.isChecked():
+                    QTimer.singleShot(0,self.restart_loop)
+                    self._last_transport_playing=False
+                    return
+                self._live_seek_tick=self.last_tick()
+            tick=(live.position_tick() if active
+                  else getattr(self,'_live_seek_tick',0))
+            ms=(live.position_ms if active
+                else round(self.tick_to_seconds(tick)*1000))
+            duration=(live.engine.duration_ms if active
+                      else round(self.tick_to_seconds(self.last_tick())*1000))
+            x=self._set_visible_playhead(tick)
+            playing=active and not live.engine.paused
+            self._update_transport_status(ms,duration,tick,playing)
+            if self._maybe_repeat_loop(tick,playing):
+                return
+            if (playing and self.follow_cursor.isChecked()
+                    and self._follow_ready_after_navigation(x)):
+                self._follow_playhead_smoothly(x)
+            return
         if (self._pending_seek_ms is not None
                 and self.preview._prepared is not None
                 and self.preview._play_process is not None):
@@ -1787,34 +2960,47 @@ class PianoRollDialog(QDialog):
             self.preview._start_audio(target)
         ms=self.preview._position()
         tick=self.seconds_to_tick(ms/1000)
-        x=self.tick_x(tick)
-        line=self._playhead.line()
-        self._playhead.setLine(x,0,x,line.y2())
+        x=self._set_visible_playhead(tick)
         duration=max(self.preview._duration_ms,
                      round(self.tick_to_seconds(self.last_tick())*1000))
-        self.position_label.setText(
-            f"{int(ms//60000):02d}:{int(ms//1000%60):02d} / "
-            f"{int(duration//60000):02d}:{int(duration//1000%60):02d}")
-        if not self._scrubbing_time:
-            self.timeline.blockSignals(True)
-            self.timeline.setValue(round(max(0,min(1,ms/max(1,duration)))*10000))
-            self.timeline.blockSignals(False)
-        self.bar_position.setText(
-            f"{int(tick//max(1,self.ticks_per_beat*4)+1)} : "
-            f"{int((tick//max(1,self.ticks_per_beat))%4+1)}")
-        if self.loop_toggle.isChecked() and duration>0 and ms>=duration-160 and (
-            self.preview._play_process is not None or self.preview._qt_active):
-            self.seek_tick(0)
-        self.play_roll.setText("Ⅱ Pausa" if (
-            (self.preview._play_process is not None or self.preview._qt_active)
-            and not self.preview._paused) else "▶ Play")
-        if (self.follow_cursor.isChecked() and
-            self.preview._play_process is not None and not self.preview._paused):
-            visible=self.view.mapFromScene(x,RULER+10)
-            if visible.x()>self.view.viewport().width()*.83 or visible.x()<0:
-                self.view.horizontalScrollBar().setValue(
-                    max(0,self.view.horizontalScrollBar().value()+
-                        int(visible.x()-self.view.viewport().width()*.35)))
+        active=(self.preview._play_process is not None
+                or self.preview._qt_active)
+        playing=active and not self.preview._paused
+        self._update_transport_status(ms,duration,tick,playing)
+        if self._maybe_repeat_loop(tick,playing):
+            return
+        if (playing and self.follow_cursor.isChecked()
+                and self._follow_ready_after_navigation(x)):
+            self._follow_playhead_smoothly(x)
+
+    def _follow_playhead_smoothly(self,scene_x):
+        """Subpixel 60Hz scrolling while keeping the MIDI clock authoritative.
+
+        Integer Qt scrollbars cannot represent the distance travelled in
+        16 milliseconds at wide zoom. Paint the fractional remainder via
+        QTransform so each frame progresses, not just every 2-3 frames.
+        """
+        view=self.view
+        scrollbar=view.horizontalScrollBar()
+        current=scrollbar.value()-view.transform().dx()
+        anchor=self._follow_anchor_px()
+        desired=float(scene_x)-anchor+self._follow_manual_offset
+        desired=max(float(scrollbar.minimum()),min(
+            float(scrollbar.maximum()),desired))
+        pixel=view.mapFromScene(QPointF(float(scene_x),RULER+10)).x()
+        if desired<=current and not (
+                pixel<KEY_WIDTH+8 and desired<current):
+            return
+        integer=int(math.floor(desired))
+        fraction=desired-integer
+        self._auto_follow_scrolling=True
+        try:
+            if scrollbar.value()!=integer:
+                scrollbar.setValue(integer)
+            if abs(view.transform().dx()+fraction)>.001:
+                view.setTransform(QTransform.fromTranslate(-fraction,0))
+        finally:
+            self._auto_follow_scrolling=False
 
     def save_current(self):
         if not self.midi or not self.current_path:return

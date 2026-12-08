@@ -76,8 +76,11 @@ class PianoRollExpanded(QWidget):
         centre.addWidget(self._caption("CUANTIZACIÓN · CORRECCIÓN"))
         row=QHBoxLayout();row.setSpacing(3)
         self.quant_div=QComboBox()
-        for div in (4,8,16,32,64):self.quant_div.addItem("1/"+str(div),div)
-        self.quant_div.setCurrentIndex(2)
+        for label,div in (("1/1",1),("1/2",2),("1/4",4),("1/8",8),
+                          ("1/8 T",12),("1/16",16),("1/16 T",24),
+                          ("1/32",32),("1/32 T",48),("1/64",64)):
+            self.quant_div.addItem(label,div)
+        self.quant_div.setCurrentIndex(self.quant_div.findData(16))
         self.quant_div.setMaximumWidth(66)
         row.addWidget(self.quant_div)
         self.quant_strength=self._slider(0,100,100," %")
@@ -87,10 +90,26 @@ class PianoRollExpanded(QWidget):
         row=QHBoxLayout();row.setSpacing(4)
         self.quant_ends=QCheckBox("Ajustar finales")
         row.addWidget(self.quant_ends)
-        self.quant_button=QPushButton("Cuantizar")
+        self.quant_button=QPushButton("Cuantizar…")
+        self.quant_button.setToolTip("Elegir alcance antes de cuantizar")
         self.quant_button.clicked.connect(self.quantize)
         row.addWidget(self.quant_button)
         centre.addLayout(row)
+        # Acciones directas, sin diálogo obligatorio, para ambos alcances.
+        # Nunca cuantizar silenciosamente toda la canción al marcar notas.
+        quant_actions=QHBoxLayout()
+        quant_actions.setSpacing(4)
+        self.quantize_all_button=QPushButton("Cuantizar todo")
+        self.quantize_selected_button=QPushButton("Cuantizar selección")
+        self.quantize_all_button.setObjectName("pianoQuantizeAll")
+        self.quantize_selected_button.setObjectName("pianoQuantizeSelected")
+        self.quantize_all_button.setToolTip("Cuantizar las notas de todas las pistas MIDI")
+        self.quantize_selected_button.setToolTip("Cuantizar solamente las notas seleccionadas")
+        self.quantize_all_button.clicked.connect(lambda:self.quantize_scope("all"))
+        self.quantize_selected_button.clicked.connect(lambda:self.quantize_scope("selected"))
+        quant_actions.addWidget(self.quantize_all_button,1)
+        quant_actions.addWidget(self.quantize_selected_button,1)
+        centre.addLayout(quant_actions)
         self.min_duration=self._add_slider(centre,"Duración mín.",1,100,8," %")
         self.min_velocity=self._add_slider(centre,"Velocidad mín.",1,127,8)
         self.sensitivity=self._add_slider(centre,"Sensibilidad",0,100,65," %")
@@ -123,28 +142,53 @@ class PianoRollExpanded(QWidget):
 
         right=self._column(cols,360,2)
         self.composition_column=right
-        right.addWidget(self._caption("COMPOSICIÓN · ARMONÍA EXPRESIVA"))
-        row=QHBoxLayout();row.setSpacing(5)
+        right.addWidget(self._caption("MELODÍA · COMPOSICIÓN EXPRESIVA"))
+        row=QHBoxLayout();row.setSpacing(1)
         self.instrument_style=QComboBox(self)
         self.instrument_style.setObjectName("compositionSoundfontGroup")
+        self.instrument_style.setProperty("preserveComboWidth",True)
+        self.instrument_style.setMinimumWidth(0)
+        self.instrument_style.setMaximumWidth(16777215)
+        self.instrument_style.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Fixed)
         self.instrument_style.setToolTip(
-            "Grupos REALES del SoundFont cargado; idénticos a los del selector inferior.")
+            ("Grupos melódicos REALES del SF2 para GENERAR melodías; "
+             "independientes de la pista y del kit de batería del rollo."))
         self.instrument_style.currentIndexChanged.connect(self._style_from_top)
         self.harmony_mode=QComboBox(self)
         self.harmony_mode.addItems(("Adaptarse al MIDI","Composición nueva"))
         self.harmony_mode.setToolTip(
             "Adaptarse: armonizar con notas y acordes existentes de todas"
             " las pistas. Si está vacío, crear una progresión nueva.")
+        group_label=QLabel("Grupo",self)
+        group_label.setObjectName("compositionSoundfontGroupLabel")
+        group_label.setFixedWidth(
+            group_label.fontMetrics().horizontalAdvance("Grupo")+3)
+        group_label.setSizePolicy(QSizePolicy.Fixed,QSizePolicy.Fixed)
+        row.addWidget(group_label,0)
         row.addWidget(self.instrument_style,1)
         row.addWidget(self.harmony_mode,1)
         right.addLayout(row)
         self.instrument_preset=QComboBox(self)
         self.instrument_preset.setObjectName("compositionSoundfontPreset")
+        self.instrument_preset.setProperty("preserveComboWidth",True)
+        self.instrument_preset.setMinimumWidth(0)
+        self.instrument_preset.setMaximumWidth(16777215)
+        self.instrument_preset.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Fixed)
         self.instrument_preset.setToolTip(
-            "Instrumentos REALES de este grupo del SF2. Elegir aquí"
-            " selecciona el mismo preset en el transporte inferior.")
+            ("Instrumento de la MELODÍA. No cambia el instrumento "
+             "de edición del rollo ni el kit de batería."))
         self.instrument_preset.currentIndexChanged.connect(self._preset_from_top)
-        right.addWidget(self.instrument_preset)
+        preset_row=QHBoxLayout()
+        preset_row.setContentsMargins(0,0,0,0)
+        preset_row.setSpacing(3)
+        preset_label=QLabel("Instrumento",self)
+        preset_label.setObjectName("compositionSoundfontPresetLabel")
+        preset_label.setFixedWidth(
+            preset_label.fontMetrics().horizontalAdvance("Instrumento")+3)
+        preset_label.setSizePolicy(QSizePolicy.Fixed,QSizePolicy.Fixed)
+        preset_row.addWidget(preset_label,0)
+        preset_row.addWidget(self.instrument_preset,1)
+        right.addLayout(preset_row)
         row=QHBoxLayout();row.setSpacing(5)
         self.tonic=QComboBox()
         self.tonic.addItems(("Do","Do♯","Re","Mi♭","Mi","Fa","Fa♯",
@@ -167,7 +211,11 @@ class PianoRollExpanded(QWidget):
         self.octave=self._half_slider(row,"Octava",2,6,4)
         right.addLayout(row)
         tempo_row=QHBoxLayout();tempo_row.setSpacing(5)
-        tempo_row.addWidget(QLabel("Tempo"))
+        tempo_label=QLabel("Pulso melodía")
+        tempo_label.setToolTip(
+            "BPM equivalentes para el fraseo de melodía. NO cambia "
+            "el tempo global MIDI ni descuadra el compás.")
+        tempo_row.addWidget(tempo_label)
         self.tempo_bpm=self._slider(35,300,120," BPM")
         self.tempo_bpm.setObjectName("compositionTempoBpm")
         self.tempo_bpm.setToolTip(
@@ -175,8 +223,10 @@ class PianoRollExpanded(QWidget):
             " duraciones largas; a tempo rápido puede incorporar más"
             " ataques. No altera los BPM de reproducción de la canción,"
             " que se ajustan abajo en el piano roll.")
-        tempo_row.addWidget(self.tempo_bpm,1)
+        self.tempo_bpm.setMaximumWidth(145)
+        tempo_row.addWidget(self.tempo_bpm,0)
         tempo_row.addWidget(self.tempo_bpm.readout)
+        tempo_row.addStretch(1)
         right.addLayout(tempo_row)
         self._tempo_debounce=QTimer(self)
         self._tempo_debounce.setSingleShot(True)
@@ -288,47 +338,45 @@ class PianoRollExpanded(QWidget):
         self.progression.setToolTip(
             "Progresión base cuando se empieza de cero.")
         self.seventh=QCheckBox("7ª")
-        # Perfiles originales portables + perfiles rítmicos locales opcionales.
-        # La colección local nunca sustituye ni es requisito de rock,
-        # salsa, cumbia, 8 beat y los demás estilos del generador.
+        # Estilo musical: elegir primero familia, después estilo específico.
+        # El catálogo ya no mezcla 72 ritmos en un desplegable gigante.
         from rhythm_style_catalog import available_styles
         from composition_style_library import grouped_style_names
+        self.style_group=QComboBox(self)
+        self.style_group.setObjectName("compositionStyleFamily")
+        self.style_group.addItem("Sin estilo",None)
+        self._style_groups=grouped_style_names()
+        for group in self._style_groups:
+            self.style_group.addItem(group,group)
+        originals=available_styles()
+        if originals:
+            title="Ritmos sintetizador MIDI externo (local)"
+            self._style_groups[title]=[(name,name) for name in
+                                      sorted(originals,key=str.casefold)]
+            self.style_group.addItem(title,title)
         self.rhythm_style=QComboBox(self)
-        self.rhythm_style.setObjectName("compositionLocalRhythmStyle")
+        self.rhythm_style.setObjectName("compositionGMRhythmStyle")
         self.rhythm_style.addItem("Sin patrón",None)
-        def heading(title):
-            self.rhythm_style.addItem("── "+title+" ──",None)
-            item=self.rhythm_style.model().item(self.rhythm_style.count()-1)
-            if item is not None:item.setEnabled(False)
-        for group,choices in grouped_style_names().items():
-            heading(group)
-            for code,label in choices:
-                self.rhythm_style.addItem(label,code)
-        available=available_styles()
-        if available:
-            heading("Biblioteca local · ritmos importados")
-            for alias,source in (("Balada romántica · biblioteca local","balada _1"),
-                                 ("Balada pop · biblioteca local","balada _2")):
-                if source in available:self.rhythm_style.addItem(alias,source)
-            for name in sorted(available,key=str.casefold):
-                label=name.replace("_"," ").strip()
-                if label.lower().startswith("rock"):
-                    label="Rock · biblioteca local ("+label+")"
-                elif label.lower().startswith("hard rock"):
-                    label="Hard rock · biblioteca local ("+label+")"
-                self.rhythm_style.addItem(label,name)
-        self.rhythm_style.setMaxVisibleItems(20)
         self.rhythm_style.setToolTip(
-            "72 estilos musicales originales del compositor organizados"
-            " por familia (siempre disponibles), más los 59 ritmos"
-            " privados si existe un disco externo configurado."
-            " Cambian ataques, acentos y síncopa de acordes y melodía;"
-            " no son pistas completas de batería ni audio de acompañamiento.")
+            "Estilo de la melodía y los acordes. Los patrones seleccionados"
+            " alteran ritmo, síncopa, fraseo y acompañamiento. Los perfiles"
+            " GM están agregados y no incluyen los MIDI originales.")
+        self.rhythm_style.setMaxVisibleItems(18)
+        self.style_group.setToolTip(
+            "Las cuatro familias de estilos melódicos existentes: "
+            "72 patrones originales, no una lista reducida.")
+        self.style_group.currentIndexChanged.connect(self._style_group_changed)
+        self._style_group_changed(self.style_group.currentIndex())
         row.addWidget(self.progression,1)
-        row.addWidget(QLabel("Estilo"))
-        row.addWidget(self.rhythm_style,1)
         row.addWidget(self.seventh)
         right.addLayout(row)
+        style_row=QHBoxLayout();style_row.setSpacing(4)
+        style_title=QLabel("Estilo musical")
+        style_title.setToolTip("Elige primero una familia y luego un estilo específico")
+        style_row.addWidget(style_title)
+        style_row.addWidget(self.style_group,1)
+        style_row.addWidget(self.rhythm_style,2)
+        right.addLayout(style_row)
         row=QHBoxLayout();row.setSpacing(5)
         self.arpeggiate=QCheckBox("Arpegiados")
         self.arpeggiate.setToolTip(
@@ -695,13 +743,16 @@ class PianoRollExpanded(QWidget):
         # No sincronizar con la canción: son controles independientes.
         return
 
-    def _publish_preview(self):
+    def _publish_preview(self,redraw=True):
         editor=self.editor()
         # El modelo MIDI ya reside en memoria. Serializarlo entero a disco
         # temporal tras cada retoque era lento y causaba tirones innecesarios.
         # Solo exportar al pulsar «Añadir MIDI» o iniciar la reproducción.
         self.home.piano_preview.set_live_editor(editor)
-        editor.redraw()
+        # Durante un commit neuronal la vista se reconstruye en lotes
+        # asíncronos; no forzar aquí un segundo redraw síncrono.
+        if redraw:
+            editor.redraw()
         editor.update_track_list()
 
     def _choose_note_scope(self,action,selected_count):
@@ -765,32 +816,62 @@ class PianoRollExpanded(QWidget):
     def quantize(self):
         e=self._ensure_editor()
         if e is None:return
-        selected=self._selected_note_keys(e)
-        scope=self._choose_note_scope("Cuantizar",len(selected))
-        if scope=="cancel":
+        scope=self._choose_note_scope("Cuantizar",len(self._selected_note_keys(e)))
+        return self.quantize_scope(scope)
+
+    def quantize_scope(self,scope):
+        """Quantize MIDI note ticks of selected/current/all tracks.
+
+        Preserve Undo; update the rendered roll and current recorded file.
+        Return an explicit result for the always-visible toolbar feedback.
+        """
+        if scope not in ("all","selected","track"):
             self.info.setText("Cuantización cancelada: MIDI sin modificar.")
-            return
-        strength=self.quant_strength.value()
-        division=self.quant_div.currentData()
-        ends=self.quant_ends.isChecked()
+            return {"status":"cancelled","changed":0}
+        e=self._ensure_editor()
+        if e is None:return {"status":"missing","changed":0}
+        selected=self._selected_note_keys(e)
+        if scope=="selected" and not selected:
+            self.info.setText("Selecciona las notas MIDI que quieres cuantizar.")
+            return {"status":"missing","changed":0}
+        strength=int(self.quant_strength.value())
+        division=int(self.quant_div.currentData() or 16)
+        ends=bool(self.quant_ends.isChecked())
         changes={}
+        moved=0
         if scope=="selected":
             for track,index in selected:
                 old=e.tracks[track]["notes"][index]
                 result=quantize([old],e.ticks_per_beat,
                                 division,strength,ends)[0]
-                if old!=result:changes[(track,index)]=result
+                if (old["start"],old["end"]) != (result["start"],result["end"]):
+                    changes[(track,index)]=result
+                    moved+=1
         else:
-            # Todas LAS PISTAS; la versión anterior solo tocaba la activa.
-            for t,tr in enumerate(e.tracks):
-                before=tr["notes"]
+            # Using a multiset counts true musical changes even when the
+            # operation reorders notes or there are identical parallel notes.
+            from collections import Counter
+            def signature(n):
+                return (n["pitch"],n["channel"],n["velocity"],
+                        n["start"],n["end"])
+            track_ids=([e.track_index] if scope=="track"
+                       else range(len(e.tracks)))
+            for t in track_ids:
+                before=e.tracks[t]["notes"]
                 if not before:continue
                 result=quantize(before,e.ticks_per_beat,
                                 division,strength,ends)
-                if result!=before:changes[t]=result
+                a=Counter(signature(n) for n in before)
+                b=Counter(signature(n) for n in result)
+                changed=sum((a-b).values())
+                if changed:
+                    changes[t]=result
+                    moved+=changed
         if not changes:
-            self.info.setText("Cuantización: sin cambios en el alcance indicado.")
-            return
+            self.info.setText(
+                f"Cuantización 1/{division}: notas ya alineadas. "
+                "Prueba otra rejilla o activa «Ajustar finales».")
+            return {"status":"already","changed":0}
         e.snapshot()
         if scope=="selected":
             for (t,index),item in changes.items():
@@ -798,11 +879,22 @@ class PianoRollExpanded(QWidget):
         else:
             for t,notes in changes.items():
                 e.tracks[t]["notes"][:]=notes
+        # Refresh from the actual MIDI model, not a preview/source copy.
         self._publish_preview()
+        tab=getattr(e,"_studio_tab",None)
+        recorder=getattr(tab,"recorder",None)
+        if recorder is not None and recorder.active_roll is not None:
+            if not recorder._save_active():
+                self.info.setText(
+                    f"Cuantización en memoria: {moved} notas. "
+                    "No se pudo guardar; usa Guardar MIDI.")
+                return {"status":"save_failed","changed":moved}
         label=(f"{len(selected)} notas seleccionadas" if scope=="selected"
-               else "todas las pistas")
+               else "la pista actual" if scope=="track" else "todas las pistas")
         self.info.setText(
-            f"Cuantización aplicada a {label}. Deshacer disponible.")
+            f"Cuantización: {moved} notas ajustadas en {label}. "
+            "Guardado y Deshacer disponibles.")
+        return {"status":"applied","changed":moved}
 
     def _selected_note_keys(self,e):
         """Las selecciones del roll mini tienen pista explícita; la del
@@ -965,10 +1057,10 @@ class PianoRollExpanded(QWidget):
         if e is None:return
         initial=getattr(e,"_initial_tracks",None)
         if initial is None:
-            self.info.setText("Reset: no se ha registrado un MIDI inicial.")
+            self.info.setText("Restablecer: no se ha registrado un MIDI inicial.")
             return
         if e.tracks==initial:
-            self.info.setText("Reset: el MIDI ya está en su estado inicial.")
+            self.info.setText("Restablecer: el MIDI ya está en su estado inicial.")
             return
         self._stop_piano_transport()
         e.snapshot()
@@ -977,8 +1069,8 @@ class PianoRollExpanded(QWidget):
         self.home.piano_preview.set_live_editor(e)
         self.home.piano_preview.set_scroll(0.)
         self.info.setText(
-            "Reset: restaurado el MIDI al abrirlo; el original sigue intacto."
-            " Puedes Deshacer el reset.")
+            "Restablecer: restaurado el MIDI al abrirlo; el original sigue intacto."
+            " Puedes Deshacer el restablecimiento.")
 
     @staticmethod
     def _track_role(track):
@@ -993,52 +1085,34 @@ class PianoRollExpanded(QWidget):
                       start_tick=0,span=None):
         e=self._ensure_editor()
         if e is None or not notes:return
+        if span is not None:
+            notes=[dict(n,start=max(0,int(n["start"])),end=min(int(span),int(n["end"]))) for n in notes if int(n["start"])<span and int(n["end"])>max(0,int(n["start"]))]
+            if not notes:return
         dirty_before=e.dirty
         redo_before=copy.deepcopy(e.future)
+        was_empty=not any(tr["notes"] for tr in e.tracks)
         e.snapshot()
         # Cada parte instrumental nueva debe poder editarse, mezclarse y
         # cambiar de SF2 sin alterar las otras. También evita cruces de
         # note_off entre melodía y acordes del mismo canal.
         track=e.tracks[e.track_index]
         prior_role=self._track_role(track)
-        # Si ya existe una pista de la función musical solicitada,
-        # generar una TOMA NUEVA sobre esa pista, no apilar interpretaciones.
+        # Select its existing dedicated melody/harmony track, but NEVER
+        # truncate or regenerate previous phrases when extending the song.
         candidate=next((i for i,tr in enumerate(e.tracks)
                 if self._track_role(tr)==role),None) if role else None
+        if prior_role==role:candidate=e.track_index
         if candidate is not None and candidate!=e.track_index:
             e.track_index=candidate
             track=e.tracks[candidate]
             prior_role=role
-        replacing=bool(role and prior_role==role and track["notes"])
-        # Rehacer una sección no debe borrar los otros 16/32 compases.
-        # Se recortan los fragmentos que cruzan el principio o final de
-        # la sección nueva para no duplicar notas del mismo canal.
         end_tick=(start_tick+span if span is not None else None)
-        if replacing:
-            retained=[]
-            for old in track["notes"]:
-                if end_tick is None:
-                    continue  # Compatibilidad con la llamada de generación total.
-                if old["end"]<=start_tick or old["start"]>=end_tick:
-                    retained.append(old)
-                else:
-                    if old["start"]<start_tick:
-                        left=dict(old,end=start_tick)
-                        if left["end"]>left["start"]:retained.append(left)
-                    if old["end"]>end_tick:
-                        right=dict(old,start=end_tick)
-                        if right["end"]>right["start"]:retained.append(right)
-            track["notes"][:]=retained
-            track["other"]=[(tick,msg) for tick,msg in track["other"]
-                    if not (getattr(msg,"channel",None) in track["channels"]
-                    and msg.type=="control_change" and msg.control in (1,11,64)
-                    and (end_tick is None or start_tick<=tick<end_tick))]
-            # Si un pedal antiguo estaba sostenido antes de la guía,
-            # limpiarlo justo al entrar en la sección regenerada.
-            track["other"].append((start_tick,mido.Message(
-                "control_change",channel=e.default_channel(),
-                control=64,value=0,time=0)))
-        create_track=bool(role and track["notes"] and prior_role!=role)
+        percussion_selected=bool(
+            role in ("melody","harmony") and prior_role!=role
+            and (9 in track.get("channels",())
+                 or any(n["channel"]==9 for n in track["notes"])))
+        create_track=bool(role and prior_role!=role
+                          and (track["notes"] or percussion_selected))
         if create_track:
             used={c for t in e.tracks for c in t.get("channels",())}
             channel=next((c for c in range(16) if c!=9 and c not in used),None)
@@ -1051,7 +1125,7 @@ class PianoRollExpanded(QWidget):
                 self.info.setText("No quedan canales MIDI libres para otra pista.")
                 return
             name=("Melodía" if role=="melody" else "Acordes")
-            name+=" · "+self.instrument_preset.currentText()
+            name+=" · "+self._instrument_name_for_role(role)
             new_track={"name":name,"notes":[],"other":[],"channels":[channel],
                        "program":0,"_composition_role":role}
             e.tracks.append(new_track)
@@ -1067,7 +1141,7 @@ class PianoRollExpanded(QWidget):
                         or original.startswith("piano_roll_borrador")):
                     track["name"]=(
                         ("Melodía" if role=="melody" else "Acordes")
-                        +" · "+self.instrument_preset.currentText())
+                        +" · "+self._instrument_name_for_role(role))
         # Los algoritmos trabajan con ticks relativos (0..N compases),
         # la pista completa almacena ticks absolutos desde la guía.
         notes=[dict(n,start=n["start"]+start_tick,
@@ -1077,19 +1151,71 @@ class PianoRollExpanded(QWidget):
                        msg.copy(channel=channel,time=0)
                        if hasattr(msg,"channel") else msg.copy(time=0))
                       for tick,msg in other_events]
-        self._apply_generated_instrument(e,channel)
-        e.current_notes.extend(notes)
-        e.current_notes.sort(key=lambda n:(n["start"],n["pitch"],n["end"]))
-        e.tracks[e.track_index]["other"].extend(other_events)
+        from composition_linked_rhythm import replace_window
+        stop=end_tick if end_tick is not None else max(n["end"] for n in notes)
+        merged,added=replace_window(e.current_notes,notes,start_tick,stop)
+        if not added:
+            e.history.pop()
+            e.future=redo_before
+            e.dirty=dirty_before
+            self.info.setText(
+                "Sin notas nuevas: se conservaron todas las notas "
+                "anteriores. Mueve el cursor para continuar.")
+            return
+        # Preserve events/programs BEFORE the cursor. New bank/program
+        # changes affect only this forward section of the instrument.
+        self._apply_generated_instrument(e,channel,role=role,
+                                         start_tick=start_tick)
+        e.current_notes[:]=merged
+        # Replace generated CC events from the previous take, including its
+        # exact release at the right boundary. Untagged/manual automation
+        # remains authoritative; never stack contradictory CC messages.
+        target=e.tracks[e.track_index]
+        previous=set(tuple(v) for v in target.get("_composition_generated_events",[]))
+        retained=set()
+        clean=[]
+        for tick,msg in target["other"]:
+            sig=(int(tick),str(msg))
+            if sig in previous and start_tick<=tick<=stop:
+                continue
+            clean.append((tick,msg))
+            if sig in previous:retained.add(sig)
+        for tick,msg in other_events:
+            if not start_tick<=tick<=stop:continue
+            if msg.type=="control_change" and any(at==tick and old.type=="control_change" and old.channel==msg.channel and old.control==msg.control for at,old in clean):continue
+            if (tick,msg) not in clean:
+                clean.append((tick,msg));retained.add((int(tick),str(msg)))
+        target["other"]=clean
+        target["_composition_generated_events"]=sorted(retained)
+        self._last_generated_count=len(added)
+        e.selected_indices.clear()
+        e.selected_index=None
         e.tracks[e.track_index]["other"].sort(key=lambda ev:ev[0])
         e.update_track_list()
         self._publish_preview()
+        # Primeras notas de una toma nueva: centrar alturas y mostrar
+        # 4–8 compases legibles, no dejar las notas pegadas abajo.
+        # En proyectos ya editados respetar el zoom escogido por el usuario.
+        if was_empty and hasattr(e,"present_midi_edit_view"):
+            e.present_midi_edit_view()
+        # Tras regenerar, Play tiene que iniciar la toma nueva, no continuar
+        # el stream anterior o un cursor de otro archivo.
+        tab=getattr(e,"_studio_tab",None)
+        if tab is not None and not tab._floating:
+            if tab._direct_transport is not None:
+                tab._direct_transport.piano_live.stop()
+            # All generators start at the explicit user cursor. Never
+            # jump to the next section automatically after one component:
+            # the user may now add chords, melody or drums at SAME bar.
+            e._live_seek_tick=max(0,int(start_tick))
+            e.update_playhead()
         meter=self._midi_meter(e)
         bar=max(1,round(e.ticks_per_beat*4*meter[0]/meter[1]))
         from_bar=start_tick//bar+1
         self.info.setText(
-            f"{description}: {len(notes)} notas · desde compás {from_bar}"
+            f"{description}: {len(added)} notas (toma sustituida) · desde compás {from_bar}"
             f" · pista {e.track_index+1} · Deshacer disponible.")
+        return len(added)
 
     def _piano_sound_transport(self):
         manager=getattr(self.home,"_floating_manager",None)
@@ -1098,110 +1224,164 @@ class PianoRollExpanded(QWidget):
         return (getattr(window,"float_transport",None) if window else None)
 
     def sync_soundfont_catalog(self,transport=None):
-        """El árbol de arriba es un espejo literal del SF2 de abajo.
+        """Independent MELODY SF2 family/voice, never the current drum roll.
 
-        No crear presets GM imaginarios: si un SF2 solo tiene piano,
-        arriba solo hay piano. QSignalBlocker evita callbacks circulares.
+        The right compositor is a generator, not a mirror of the selected
+        MIDI track's editable SoundFont. A selected percussion track must
+        not switch the melody to Standard Drums.
         """
         transport=transport or self._piano_sound_transport()
-        if transport is None or not hasattr(transport,"sf2_family"):return
+        if transport is None or not hasattr(transport,"piano_live"):return
+        catalog=transport.piano_live.catalog()
+        available={key:voices for key,voices in catalog.items()
+                   if int(key[0])!=128 and voices}
+        previous_group=self.instrument_style.currentData()
+        previous_voice=self.instrument_preset.currentData()
         families=transport.sf2_family
-        programs=transport.sf2_program
         with QSignalBlocker(self.instrument_style):
             self.instrument_style.clear()
-            for i in range(families.count()):
-                self.instrument_style.addItem(
-                    families.itemText(i),families.itemData(i))
-            self.instrument_style.setCurrentIndex(families.currentIndex())
-        with QSignalBlocker(self.instrument_preset):
-            self.instrument_preset.clear()
-            for i in range(programs.count()):
-                self.instrument_preset.addItem(
-                    programs.itemText(i),programs.itemData(i))
-            self.instrument_preset.setCurrentIndex(programs.currentIndex())
-        has_voice=(self.instrument_preset.currentData() is not None)
-        self.instrument_style.setEnabled(families.count()>0)
-        self.instrument_preset.setEnabled(has_voice)
-        self.gen_melody.setEnabled(has_voice)
+            for key,voices in sorted(available.items()):
+                i=next((i for i in range(families.count())
+                        if families.itemData(i)==key),-1)
+                label=(families.itemText(i) if i>=0
+                       else "Grupo "+str(key[1]))
+                self.instrument_style.addItem(label,key)
+            selected=previous_group if previous_group in available else (
+                (0,0) if (0,0) in available else next(iter(available),None))
+            index=next((i for i in range(self.instrument_style.count())
+                        if self.instrument_style.itemData(i)==selected),-1)
+            self.instrument_style.setCurrentIndex(index)
+        self._populate_melody_voices(previous_voice)
+        self.instrument_style.setEnabled(bool(available))
+        self.gen_melody.setEnabled(
+            self.instrument_preset.currentData() is not None)
         self._sync_chord_availability()
 
-    def _style_from_top(self,index):
+    def _populate_melody_voices(self,preferred=None):
         transport=self._piano_sound_transport()
-        if transport is None:return
-        key=self.instrument_style.itemData(index)
-        target=next((i for i in range(transport.sf2_family.count())
-                     if transport.sf2_family.itemData(i)==key),-1)
-        if target>=0:
-            transport.sf2_family.setCurrentIndex(target)
-            self.sync_soundfont_catalog(transport)
+        catalog=(transport.piano_live.catalog() if transport else {})
+        family=self.instrument_style.currentData()
+        voices=[(int(bank),int(program),str(name))
+                for bank,program,name in catalog.get(family,())
+                if int(bank)!=128]
+        old=preferred if preferred is not None else (
+            self.instrument_preset.currentData())
+        ids={(bank,program) for bank,program,_ in voices}
+        preferred=(old if old in ids else
+                   ((0,0) if (0,0) in ids else
+                    next(iter(ids),None)))
+        with QSignalBlocker(self.instrument_preset):
+            self.instrument_preset.clear()
+            for bank,program,name in voices:
+                self.instrument_preset.addItem(
+                    f"{program+1:03d} · {name}",(bank,program))
+            index=next((i for i in range(self.instrument_preset.count())
+                        if self.instrument_preset.itemData(i)==preferred),-1)
+            self.instrument_preset.setCurrentIndex(index)
+        self.instrument_preset.setEnabled(bool(voices))
+        self.gen_melody.setEnabled(
+            self.instrument_preset.currentData() is not None)
+
+    def _style_group_changed(self,index):
+        """Exponer solo estilos de esta familia, conservando el código real."""
+        selected=self.style_group.itemData(index)
+        prior=self.rhythm_style.currentData()
+        with QSignalBlocker(self.rhythm_style):
+            self.rhythm_style.clear()
+            self.rhythm_style.addItem("Sin patrón",None)
+            for code,label in self._style_groups.get(selected,()):
+                self.rhythm_style.addItem(label,code)
+            chosen=next((i for i in range(self.rhythm_style.count())
+                         if self.rhythm_style.itemData(i)==prior),-1)
+            if chosen>=0:self.rhythm_style.setCurrentIndex(chosen)
+            elif selected is not None and self.rhythm_style.count()>1:
+                self.rhythm_style.setCurrentIndex(1)
+
+    def _style_from_top(self,index):
+        # This selector changes only the MELODY generator's available
+        # presets. Never change transport.sf2_family or the MIDI track.
+        self._populate_melody_voices()
+        self._sync_chord_availability()
 
     def _preset_from_top(self,index):
-        transport=self._piano_sound_transport()
-        if transport is None:return
-        key=self.instrument_preset.itemData(index)
-        if key is None:return
-        # bottom pair has the authoritative chosen bank/program.
-        target=next((i for i in range(transport.sf2_program.count())
-                     if transport.sf2_program.itemData(i)==key),-1)
-        if target>=0:
-            transport.sf2_program.setCurrentIndex(target)
-            self.sync_soundfont_catalog(transport)
+        # Merely record the desired melodic program for next generation.
+        # The actual program change goes into the newly generated track.
+        self.gen_melody.setEnabled(
+            self.instrument_preset.currentData() is not None)
 
-    def _selected_sf2_profile(self):
+    def _chord_tab(self):
+        tab=getattr(self.editor(),"_studio_tab",None)
+        return (tab if tab is not None
+                and not getattr(tab,"_floating",True)
+                and hasattr(tab,"chord_voice") else None)
+
+    def _instrument_for_role(self,role):
+        """Chord voice is a DIFFERENT melodic preset from the active drum kit."""
+        tab=self._chord_tab() if role=="harmony" else None
+        if tab is not None:return tab.chord_voice.currentData()
+        return self.instrument_preset.currentData()
+
+    def _instrument_name_for_role(self,role):
+        tab=self._chord_tab() if role=="harmony" else None
+        if tab is not None:return tab.chord_voice.currentText()
+        return self.instrument_preset.currentText()
+
+    def _selected_sf2_profile(self,role="harmony"):
         from composition_adaptive import profile_for_program
-        voice=self.instrument_preset.currentData()
-        if voice is None:return None
-        bank,program=voice
+        selected=self._instrument_for_role(role)
+        if selected is None:return None
+        bank,program=selected
         if bank==128:return None
         return profile_for_program(program)
 
     def _sync_chord_availability(self):
-        from composition_adaptive import profile_for_program
-        selected=self.instrument_preset.currentData()
-        profile=self._selected_sf2_profile()
+        selected=self._instrument_for_role("harmony")
+        profile=self._selected_sf2_profile("harmony")
         can_chord=bool(profile and not profile.mono)
         self.gen_chords.setEnabled(can_chord)
         self.arpeggiate.setEnabled(can_chord)
         if selected is None:
-            self.gen_chords.setToolTip("Carga primero un banco SF2.")
+            self.gen_chords.setToolTip(
+                "Carga un SoundFont con instrumentos melódicos para acordes.")
         elif not can_chord:
             self.gen_chords.setToolTip(
-                "Instrumento monofónico (o percusión): no admite"
-                " acordes de notas simultáneas. Selecciona un piano,"
-                " guitarra o instrumento polifónico del SF2.")
+                "El instrumento elegido para acordes no es polifónico.")
         else:
             self.gen_chords.setToolTip(
-                "Generar acordes con el instrumento polifónico"
-                " seleccionado, en bloque o arpegiados.")
+                "Generar acordes con instrumento melódico propio, sin cambiar"
+                " ni convertir el kit de batería seleccionado.")
 
-    def _apply_generated_instrument(self,e,channel):
+    def _apply_generated_instrument(self,e,channel,role=None,start_tick=0):
         """Un único instrumento para el canal activo, no TODAS las pistas.
 
         Se escribe dentro del snapshot existente de la generación:
         el mismo Deshacer revierte las notas, programa y CC expresivos.
         """
-        selected=self.instrument_preset.currentData()
+        selected=self._instrument_for_role(role)
         if selected is None:return
         import mido
         bank,program=selected
         if bank==128:return
         track=e.tracks[e.track_index]
-        old=track["other"]
-        track["other"]=[(at,msg) for at,msg in old
-                        if not (getattr(msg,"channel",None)==channel
-                                and (msg.type=="program_change"
-                                     or (msg.type=="control_change"
-                                         and msg.control in (0,32))))]
+        # A selected new timbre cannot erase past sound changes. Program
+        # changes are inserted exactly at this generation's guide tick.
+        point=max(0,int(start_tick))
+        def overwritten(at,msg):
+            return (at==point and getattr(msg,"channel",None)==channel
+                    and (msg.type=="program_change" or
+                        (msg.type=="control_change" and msg.control in (0,32))))
+        track["other"]=[(at,msg) for at,msg in track["other"]
+                        if not overwritten(at,msg)]
         if bank:
-            track["other"].append((0,mido.Message(
+            track["other"].append((point,mido.Message(
                 "control_change",channel=channel,control=0,
                 value=min(127,bank//128),time=0)))
-            track["other"].append((0,mido.Message(
+            track["other"].append((point,mido.Message(
                 "control_change",channel=channel,control=32,
                 value=bank%128,time=0)))
-        track["other"].append((0,mido.Message(
+        track["other"].append((point,mido.Message(
             "program_change",channel=channel,program=program,time=0)))
-        track["program"]=program
+        if point==0 or not track["notes"]:track["program"]=program
         track["channels"]=sorted(set(track["channels"])|{channel})
         track["other"].sort(key=lambda n:n[0])
 
@@ -1211,15 +1391,25 @@ class PianoRollExpanded(QWidget):
               if self.random_each.isChecked() else self.seed.value())
         # No armonizar con la versión de sí misma que va a sustituirse:
         # el contexto es la OTRA parte, o las notas originales del usuario.
-        from composition_registers import local_context,bar_ticks
+        from composition_registers import bar_ticks
+        from composition_linked_rhythm import harmonic_reference_notes
         meter=self._midi_meter(e)
         start=self._generation_start_tick(e,meter)
-        duration=self.bars.value()*bar_ticks(e.ticks_per_beat,meter)
-        context=local_context(
-            [n for track in e.tracks
-             if self._track_role(track)!=role
-             for n in track["notes"]],start,duration)
-        mode=("Libre" if self.harmony_mode.currentIndex()==1 else "Auto")
+        measure=bar_ticks(e.ticks_per_beat,meter)
+        duration=self.bars.value()*measure
+        context=harmonic_reference_notes(
+            e.tracks,role,start,duration,measure)
+        chord_tab=self._chord_tab() if role=="harmony" else None
+        source_index=(chord_tab.chord_mode.currentIndex()
+                      if chord_tab is not None
+                      else self.harmony_mode.currentIndex())
+        # Chord mode: index 0 = new composition; index 1 = follow MIDI.
+        mode=("Libre" if source_index==0 else "Auto") if chord_tab else (
+            "Libre" if source_index==1 else "Auto")
+        # Percussion has GM drum pitches, NOT a harmonic key.
+        # Follow its RHYTHM separately without forcing a false tonality.
+        if mode=="Auto" and not context:
+            mode="Libre"
         root=self.tonic.currentIndex()
         scale=self.scale.currentText()
         if context and mode=="Auto" and self.auto_tonality.isChecked():
@@ -1228,20 +1418,35 @@ class PianoRollExpanded(QWidget):
             if root!=self.tonic.currentIndex() or scale!=self.scale.currentText():
                 self.tonic.setCurrentIndex(root)
                 self.scale.setCurrentText(scale)
-        selected=self.instrument_preset.currentData()
+        selected=self._instrument_for_role(role)
         if selected is None:
-            self.info.setText("Carga un SF2 y elige un instrumento disponible.")
+            self.info.setText("Carga un SF2 y elige un instrumento melódico.")
             return None
         bank,program=selected
         if bank==128:
-            self.info.setText("Selecciona un instrumento melódico, no un kit de batería.")
+            self.info.setText(
+                "Acordes y melodía necesitan un instrumento melódico,"
+                " no un kit de batería.")
             return None
+        if role=="harmony":
+            from composition_adaptive import profile_for_program
+            if profile_for_program(program).mono:
+                self.info.setText(
+                    "Elige un instrumento polifónico para los acordes.")
+                return None
         return seed,context,mode,program
 
     def _generation_start_tick(self,e,meter):
         """La guía de la vista pequeña es el origen; editor completo como
         respaldo. Desplazarse con scroll no mueve la guía ni crea notas.
         """
+        tab=getattr(e,"_studio_tab",None)
+        if tab is not None and not tab._floating:
+            live=e._studio_live()
+            tick=(live.position_tick() if live is not None and live.running
+                  else getattr(e,"_live_seek_tick",0))
+            return max(0,round(int(tick or 0)/max(1,e.quant_ticks or 1))*
+                       max(1,e.quant_ticks or 1))
         preview=self.home.piano_preview
         tick=getattr(preview,"playhead_tick",None)
         if tick is None:
@@ -1258,14 +1463,13 @@ class PianoRollExpanded(QWidget):
         return round(tick/unit)*unit
 
     def _generation_window(self,e,role,program,meter):
-        from composition_registers import (
-            bar_ticks,local_context,bounds_for_role)
+        from composition_registers import bar_ticks,bounds_for_role
+        from composition_linked_rhythm import harmonic_reference_notes
         start=self._generation_start_tick(e,meter)
-        duration=self.bars.value()*bar_ticks(e.ticks_per_beat,meter)
-        context_abs=[n for track in e.tracks
-                     if self._track_role(track)!=role
-                     for n in track["notes"]]
-        context=local_context(context_abs,start,duration)
+        measure=bar_ticks(e.ticks_per_beat,meter)
+        duration=self.bars.value()*measure
+        context=harmonic_reference_notes(
+            e.tracks,role,start,duration,measure)
         from composition_adaptive import profile_for_program
         bounds,error=bounds_for_role(
             role,context,self.octave.value(),profile_for_program(program),
@@ -1323,7 +1527,7 @@ class PianoRollExpanded(QWidget):
             derived_seed=random.Random(candidate_seed).randrange(2**32)
             plan,_=context_plan(context,tpb,bars,root,scale,
                 derived_seed,mode,self.progression.currentData(),meter,
-                rhythm_style=self.rhythm_style.currentData())
+                rhythm_style=self._role_style_code(role))
             return plan
         best_result,best_review,selected=choose_best(
             generator,base_seed=base_seed,alternatives=4,
@@ -1333,6 +1537,36 @@ class PianoRollExpanded(QWidget):
                             "context","lo","hi")},
             enabled=self.auto_quality.isChecked())
         return best_result,best_review,selected
+
+    def _role_style_code(self,role):
+        tab=self._chord_tab() if role=="harmony" else None
+        if tab is not None and hasattr(tab,"chord_rhythm_style"):
+            return tab.chord_rhythm_style.currentData()
+        return self.rhythm_style.currentData()
+
+    def _role_generator_bpm(self,role):
+        tab=self._chord_tab() if role=="harmony" else None
+        if tab is not None and hasattr(tab,"chord_tempo"):
+            return int(tab.chord_tempo.value())
+        return int(self.tempo_bpm.value())
+
+    def _linked_rhythmic_notes(self,generated,e,role,start_tick,span,meter):
+        """Apply only the explicitly chosen rhythmic reference for NEW notes."""
+        tab=getattr(e,"_studio_tab",None)
+        if tab is None:return generated
+        field=(tab.melody_rhythm_source if role=="melody"
+               else tab.chord_rhythm_source)
+        mode=field.currentData()
+        if mode=="Libre":return generated
+        from composition_linked_rhythm import (
+            reference_tracks,align_new_notes)
+        measure=max(1,round(e.ticks_per_beat*4*meter[0]/meter[1]))
+        references=reference_tracks(
+            e.tracks,mode,start_tick,span,measure,exclude_role="chords" if role=="harmony" else role)
+        control=(tab.melody_rhythm_strength if role=="melody"
+                 else tab.chord_rhythm_strength)
+        return align_new_notes(
+            generated,references,start_tick,span,measure,control.value())
 
     def generate_melody(self):
         e=self._ensure_editor()
@@ -1350,7 +1584,7 @@ class PianoRollExpanded(QWidget):
             bars=self.bars.value(),density=self.density.value(),
             octave=self.octave.value(),pitch_bounds=pitch_bounds,
             division=self.rhythm.currentData(),
-            velocity=e.velocity.value(),channel=e.default_channel(),
+            velocity=e.velocity.value(),channel=0,
             existing=context,mode=mode,instrument="Automático",
             program=program,progression=self.progression.currentData(),
             generator_bpm=self.tempo_bpm.value(),
@@ -1369,7 +1603,20 @@ class PianoRollExpanded(QWidget):
         feedback=(f" · {review.summary} · toma {selected}/"
                   f"{4 if self.auto_quality.isChecked() else 1}"
                   f" · {review.changes} ajustes")
-        self._append_notes(generated,
+        tab=getattr(e,"_studio_tab",None)
+        shared=getattr(tab,"_shared_section_context",None)
+        if shared and getattr(tab,"_shared_section_enabled",False):
+            from composition_song_plan import reshape_role_notes
+            generated=reshape_role_notes(
+                generated,"melody",shared["section"],
+                bars=self.bars.value(),seed=seed)
+        try:
+            generated=self._linked_rhythmic_notes(
+                generated,e,"melody",start_tick,span,meter)
+        except ValueError as exc:
+            self.info.setText(str(exc))
+            return
+        return self._append_notes(generated,
            f"Melodía {profile}{feedback} · ritmo {style_label}"
            f" · armonía {source} · semilla {seed}",
            pedal,role="melody",start_tick=start_tick,span=span)
@@ -1380,8 +1627,10 @@ class PianoRollExpanded(QWidget):
         from composition_adaptive import harmonic_accompaniment
         inputs=self._composition_inputs(e,"harmony")
         if inputs is None:return
-        if self._selected_sf2_profile().mono:
-            self.info.setText("Este instrumento es monofónico: no puede generar acordes.")
+        profile=self._selected_sf2_profile("harmony")
+        if profile is None or profile.mono:
+            self.info.setText(
+                "Elige un instrumento polifónico de acordes en el SoundFont.")
             return
         seed,context,mode,program=inputs
         meter=self._midi_meter(e)
@@ -1391,30 +1640,47 @@ class PianoRollExpanded(QWidget):
         args=dict(
             root=self.tonic.currentIndex(),scale=self.scale.currentText(),
             bars=self.bars.value(),progression=self.progression.currentData(),
-            generator_bpm=self.tempo_bpm.value(),
+            generator_bpm=self._role_generator_bpm("harmony"),
             ligatures=self.ligatures.isChecked(),
             seventh=self.seventh.isChecked(),
+            fifths=(self._chord_tab().chord_fifths.isChecked()
+                    if self._chord_tab() is not None
+                    and hasattr(self._chord_tab(),"chord_fifths")
+                    else False),
             inversion=self.inversion.value(),
             octave=max(2,self.octave.value()-1),
             pitch_bounds=pitch_bounds,
-            velocity=e.velocity.value(),channel=e.default_channel(),
+            velocity=e.velocity.value(),channel=0,
             existing=context,mode=mode,instrument="Automático",
             program=program,arpeggiate=self.arpeggiate.isChecked(),
             meter=meter,pedal=self.melody_pedal.isChecked(),
             pedal_amount=self.pedal_amount.value(),
             dynamics=self.dynamics_amount.value(),return_events=True,
-            rhythm_style=self.rhythm_style.currentData())
+            rhythm_style=self._role_style_code("harmony"))
         (generated,events,source,profile),review,selected=(
             self._best_musical_candidate(
                 e,role="harmony",base_seed=seed,context=context,mode=mode,
                 program=program,meter=meter,pitch_bounds=pitch_bounds,
                 generator=lambda proposal_seed:harmonic_accompaniment(
                     e.ticks_per_beat,seed=proposal_seed,**args)))
-        style_label=(self.rhythm_style.currentData() or "libre")
+        style_label=(self._role_style_code("harmony") or "libre")
         feedback=(f" · {review.summary} · toma {selected}/"
                   f"{4 if self.auto_quality.isChecked() else 1}"
                   f" · {review.changes} ajustes")
-        self._append_notes(generated,
+        tab=getattr(e,"_studio_tab",None)
+        shared=getattr(tab,"_shared_section_context",None)
+        if shared and getattr(tab,"_shared_section_enabled",False):
+            from composition_song_plan import reshape_role_notes
+            generated=reshape_role_notes(
+                generated,"harmony",shared["section"],
+                bars=self.bars.value(),seed=seed)
+        try:
+            generated=self._linked_rhythmic_notes(
+                generated,e,"harmony",start_tick,span,meter)
+        except ValueError as exc:
+            self.info.setText(str(exc))
+            return
+        return self._append_notes(generated,
            f"Acordes {profile}{feedback} · ritmo {style_label}"
            f" · armonía {source} · semilla {seed}",
            events,role="harmony",start_tick=start_tick,span=span)
@@ -1483,6 +1749,9 @@ class PianoRollExpanded(QWidget):
     def commit_to_project(self):
         e=self._ensure_editor()
         if e is None:return
+        tab=getattr(self.home.main,"piano_roll_pro_tab",None)
+        if tab is not None and tab.piano is e:
+            return tab._publish_piano_midi()
         project=getattr(self.home.main,"project_dir",None)
         if project is None:
             self.info.setText("Abre o crea primero un proyecto.")
@@ -1511,7 +1780,7 @@ class PianoRollExpanded(QWidget):
             return
         self._draft_active=False
         e._initial_tracks=copy.deepcopy(e.tracks)
-        e.dirty=False;e.history.clear();e.future.clear()
+        e.dirty=False
         e.current_path=dest
         e.file_label.setText(dest.name)
         self.home.selected_midi=dest

@@ -166,11 +166,13 @@ class StereoBar(QWidget):
         self.scale=scale
         self.setMinimumWidth(28)
         self.setMinimumHeight(90)
-        self.setToolTip("Nivel real L/R · −60 a +6 dBFS · retención de pico")
+        self.setToolTip("Nivel real L/R · −80 a +6 dBFS · ataque rápido y retención de pico")
 
     def set_peaks(self,left,right):
-        self.levels.feed((max(0.,float(left)),max(0.,float(right))),
-                         (max(0.,float(left)),max(0.,float(right))))
+        values=(max(0.,float(left)),max(0.,float(right)))
+        held=tuple(max(values[i],self.levels.held[i]*.90) for i in (0,1)) if any(values) else (0.,0.)
+        self.levels.feed(values,values)
+        self.levels.held=list(held)
         self.update()
 
     def paintEvent(self,event):
@@ -188,8 +190,8 @@ class StereoBar(QWidget):
         p.setFont(QFont("Sans",6))
         span=bottom-top
         if self.scale:
-            for db in (6,0,-12,-24,-36,-48,-60):
-                y=top+(6-db)/66*span
+            for db in (6,0,-12,-24,-36,-48,-60,-72,-80):
+                y=top+(6-db)/86*span
                 p.drawText(QRectF(0,y-5,13,11),Qt.AlignRight,str(db))
                 p.setPen(QPen(QColor("#345062"),.5))
                 p.drawLine(bars_left-1,int(y),w-2,int(y))
@@ -199,10 +201,10 @@ class StereoBar(QWidget):
             x=bars_left+c*(bar_w+gap)
             amplitude=self.levels.shown[c]
             db=20*math.log10(max(amplitude,1.e-6))
-            count=int(max(0,min(segs,round((db+60)/66*segs))))
+            count=int(max(0,min(segs,round((db+80)/86*segs))))
             hold=self.levels.held[c]
-            held_db=20*math.log10(max(hold,1.e-6))
-            hold_idx=int(max(0,min(segs-1,round((held_db+60)/66*segs)-1)))
+            held_db=20*math.log10(max(hold,1.e-8))
+            hold_idx=int(max(0,min(segs-1,round((held_db+80)/86*segs)-1)))
             for i in range(segs):
                 y=bottom-(i+1)*span/segs
                 y1=bottom-i*span/segs-1
@@ -398,7 +400,7 @@ class ProChannelStrip(QFrame):
         self.controls={**DEFAULT_CHANNEL,**console.control_state.get(key,{})}
         self.setObjectName("proStrip")
         self.setProperty("active",source is not None)
-        self.setMinimumWidth(58);self.setMaximumWidth(90)
+        self.setMinimumWidth(46);self.setMaximumWidth(90)
         self.setSizePolicy(QSizePolicy.Fixed,QSizePolicy.Expanding)
         self.setToolTip(f"Canal {index+1}: {name} · {source or 'sin archivo'}")
         self.setAcceptDrops(True)
@@ -478,8 +480,8 @@ class ProChannelStrip(QFrame):
         self.fader.setInvertedControls(False)
         fader_area.addWidget(self.fader,0)
         self.meter=StereoBar(self,scale=True)
-        self.meter.setMinimumWidth(27)
-        self.meter.setMaximumWidth(40)
+        self.meter.setMinimumWidth(0)
+        self.meter.setMaximumWidth(22)
         self.meter.setFixedHeight(96)
         self.meter.setSizePolicy(QSizePolicy.Expanding,QSizePolicy.Fixed)
         fader_area.addWidget(self.meter,1)
@@ -525,6 +527,14 @@ class ProChannelStrip(QFrame):
         # Mismo factor de reducción también en pantallas pequeñas.
         self.fader.setFixedHeight(70 if compact else 96)
         self.meter.setFixedHeight(70 if compact else 96)
+        # 16 canales en pantalla estrecha: 32+27 px antes excedía
+        # el ancho de la tira (~49 px) y el VU quedaba totalmente recortado.
+        self.fader.setFixedWidth(20 if compact else 22)
+        self.meter.setMinimumWidth(0)
+        self.meter.setFixedWidth(18 if compact else 20)
+        # La escala dB permanece en MASTER/BUS, no ocupa el VU de canal.
+        self.meter.scale=False
+        self.meter.show()
         self.updateGeometry()
 
     def _accept_audio_drop(self,event):
@@ -1178,9 +1188,9 @@ class StudioProConsole(ProjectMixerView):
                                     for channel in loaded)
 
     def effective_levels(self):
-        master=self.home.master_volume.value()/100.
+        # El nivel general se aplica solo en la salida máster, no en cada canal.
         return {channel:(0. if entry["mute"].isChecked() else
-                         master*entry["fader"].value()/100.)
+                         entry["fader"].value()/100.)
                 for channel,entry in self.channels.items()
                 if entry["source"]}
 
@@ -1682,6 +1692,7 @@ class StudioProConsole(ProjectMixerView):
                 self.transport.live.configure_channel(
                     key,element["strip"].controls)
         self.transport.live.set_track_levels(self.effective_levels())
+        self.transport.live.set_master_volume(self.home.master_volume.value()/100.)
 
     def _level(self,key,amount,readout):
         # Las ganancias de los faders conservan la lógica previa.
@@ -1974,7 +1985,7 @@ class StudioProConsole(ProjectMixerView):
             if paused:live.pause()
             self.summary.setText("Instrumento MIDI aplicado · reproducción sincronizada")
         else:
-            self.summary.setText("Instrumento renderizado · pulsa Play para escuchar")
+            self.summary.setText("Instrumento renderizado · pulsa Reproducir para escuchar")
 
     def _on_midi_render_failed(self,key,reason):
         """Si ya existía audio válido, conservarlo ante un render fallido."""
@@ -2194,7 +2205,10 @@ class StudioProConsole(ProjectMixerView):
             text=("-∞" if level==0 else f"{20*math.log10(level/100):+.1f}")
             readout.setText(text+" dB")
         self.wave.position=max(0.,min(1.,position))
-        self.wave.update()
+        now=time.monotonic()
+        if now>=getattr(self,"_next_wave_refresh",0.):
+            self.wave.update()
+            self._next_wave_refresh=now+.065
 
     def reopen(self):
         super().reopen()
@@ -2237,9 +2251,12 @@ class ProConsoleTransport(ProjectMixerTransport):
         QSlider::handle:horizontal{width:11px;margin:-4px 0;
             background:#e6faff;border:1px solid #ffffff;border-radius:4px;}
         """)
-        row=QHBoxLayout(self)
-        row.setContentsMargins(5,2,5,2)
+        outer=QVBoxLayout(self)
+        outer.setContentsMargins(5,2,5,2)
+        outer.setSpacing(1)
+        row=QHBoxLayout()
         row.setSpacing(5)
+        outer.addLayout(row)
         self.play=QPushButton("▶",self)
         self.pause=QPushButton("Ⅱ",self)
         self.stop=QPushButton("■",self)
@@ -2251,6 +2268,12 @@ class ProConsoleTransport(ProjectMixerTransport):
         row.addWidget(self.play)
         row.addWidget(self.pause)
         row.addWidget(self.stop)
+        self.loop_btn=QPushButton("↻ Bucle",self)
+        self.loop_btn.setObjectName("proConsoleLoopButton")
+        self.loop_btn.setFixedWidth(68)
+        self.loop_btn.setCheckable(True)
+        self.loop_btn.setToolTip("Bucle A–B activado: repetir el tramo marcado en la barra inferior")
+        row.addWidget(self.loop_btn)
         self.record=QPushButton("● REC",self)
         self.record.setObjectName("recButton")
         self.record.setCheckable(True)
@@ -2275,7 +2298,19 @@ class ProConsoleTransport(ProjectMixerTransport):
         self.status.setMaximumWidth(240)
         row.addWidget(self.status,0)
         row.addStretch(1)
-        self.setFixedHeight(37)
+        from mixer_loop_widget import MixerLoopBar
+        loop_row=QHBoxLayout()
+        loop_row.setSpacing(6)
+        loop_row.addWidget(_txt("BUCLE A–B",self,8,"#7ddff1",True))
+        self.loop_bar=MixerLoopBar(self)
+        loop_row.addWidget(self.loop_bar,1)
+        self.loop_times=_txt("A 00:00   B 00:00",self,8,"#9bd8e7")
+        self.loop_times.setFixedWidth(135)
+        loop_row.addWidget(self.loop_times)
+        outer.addLayout(loop_row)
+        self.setFixedHeight(67)
+        self.loop_btn.toggled.connect(self._loop_toggled)
+        self.loop_bar.rangeChanged.connect(self._loop_range_changed)
         self.play.clicked.connect(self.play_selected)
         self.pause.clicked.connect(self.pause_selected)
         self.stop.clicked.connect(self.stop_selected)
@@ -2284,14 +2319,71 @@ class ProConsoleTransport(ProjectMixerTransport):
         self.track_meters={}
         # El master físico y el de Inicio son el MISMO control de ganancia.
         self.view.home.master_volume.valueChanged.connect(
-            lambda value:(self.live.set_track_levels(
-                self.view.effective_levels()),self.selection_changed()))
+            lambda value:self.live.set_master_volume(value/100.))
+        self.live.set_master_volume(self.view.home.master_volume.value()/100.)
         self.timer=QTimer(self)
-        self.timer.setInterval(90)
+        # Los controles/catálogo no se revisan en cada cuadro de vúmetro.
+        self.timer.setInterval(180)
         self.timer.timeout.connect(self.refresh)
         self.timer.start()
+        self.meter_timer=QTimer(self)
+        self.meter_timer.setTimerType(Qt.PreciseTimer)
+        self.meter_timer.setInterval(16)
+        self.meter_timer.timeout.connect(self._meter_tick)
+        self.meter_timer.start()
         self.view.attach_transport(self)
         self.refresh()
+        self._meter_tick()
+
+    def _loop_toggled(self,enabled):
+        a,b=self.loop_bar.range_ms
+        self.loop_bar.set_active(enabled)
+        if enabled and b-a<250:
+            # Al activar antes del primer Play, los límites se fijan
+            # al averiguar la duración real del proyecto.
+            if not self.live.duration_ms:return
+            self.loop_bar.set_range(0,self.live.duration_ms)
+            a,b=self.loop_bar.range_ms
+        self.live.set_loop(enabled,a,b)
+        self._loop_range_changed(a,b)
+
+    def _loop_range_changed(self,a,b):
+        from preview_player import timecode
+        self.loop_times.setText(f"A {timecode(a)}   B {timecode(b)}")
+        if self.loop_btn.isChecked() and b-a>=250:
+            self.live.set_loop(True,a,b)
+
+    def _meter_tick(self):
+        """30 cuadros/s desde muestras ya emitidas, no desde un render offline."""
+        from preview_player import timecode
+        duration=self.live.duration_ms
+        if duration != self.loop_bar._duration:
+            self.loop_bar.set_duration(duration)
+            if self.loop_btn.isChecked():
+                a,b=self.loop_bar.range_ms
+                self.live.set_loop(True,a,b)
+            self._loop_range_changed(*self.loop_bar.range_ms)
+        running=self.live.running
+        pos=self.live.position() if running else 0
+        if (running and not self.live.paused and
+                self.loop_btn.isChecked() and
+                not self.live.seamless_loop and
+                self.loop_bar.range_ms[1]-self.loop_bar.range_ms[0]>=250 and
+                pos>=self.loop_bar.range_ms[1]-18):
+            # Fallback para bucles mayores de 60 s: no guardar gigabytes
+            # de PCM en memoria solo por activar el modo de repetición.
+            self.live.seek(self.loop_bar.range_ms[0])
+            pos=self.live.position()
+        self.clock.setText(f"{timecode(pos)} / {timecode(duration)}")
+        if not self.timeline.isSliderDown() and duration:
+            with QSignalBlocker(self.timeline):
+                self.timeline.setValue(round(1000*pos/duration))
+        self.loop_bar.set_cursor(pos)
+        playing=running and not self.live.paused
+        peaks,master,buses=self.live.drain_meter_peaks()
+        if not playing:
+            peaks={};master=(0.,0.);buses={}
+        self.view.update_meters(peaks,master,buses,pos/max(1,duration))
 
     def _sync_meters(self):
         self._meter_names=tuple(self.view._channel_plan())
@@ -2349,8 +2441,11 @@ class ProConsoleTransport(ProjectMixerTransport):
         from preview_player import timecode
         self._sync_meters()
         if self.live.running and (
-            (self.live.duration_ms and self.live.position()>=self.live.duration_ms)
-            or (self.live._eof and self.live._queue.empty() and self.live.blocks)):
+            ((not self.loop_btn.isChecked() or not self.live.seamless_loop)
+             and self.live.duration_ms and
+             self.live.position()>=self.live.duration_ms)
+            or (not self.live.seamless_loop and
+                self.live._eof and self.live._queue.empty() and self.live.blocks)):
             self.live.stop()
             with QSignalBlocker(self.record):
                 self.record.setChecked(False)
@@ -2359,17 +2454,8 @@ class ProConsoleTransport(ProjectMixerTransport):
         self.stop.setEnabled(self.live.running)
         self.record.setEnabled(self.live.running)
         self.timeline.setEnabled(self.live.running and self.live.duration_ms>0)
-        pos=self.live.position() if self.live.running else 0
-        self.clock.setText(f"{timecode(pos)} / {timecode(self.live.duration_ms)}")
-        if not self.timeline.isSliderDown() and self.live.duration_ms:
-            with QSignalBlocker(self.timeline):
-                self.timeline.setValue(round(1000*pos/self.live.duration_ms))
-        playing=self.live.running and not self.live.paused
-        peaks=self.live.track_peaks if playing else {}
-        master=self.live.master_peaks if playing else (0.,0.)
-        buses=self.live.bus_peaks if playing else {}
-        fraction=pos/max(1,self.live.duration_ms)
-        self.view.update_meters(peaks,master,buses,fraction)
+        # El vúmetro y el reloj corren en _meter_tick a 30 Hz,
+        # independientes del refresco lento de botones y catálogo.
         if self.live.running and not self.live.paused and not self.live.recording:
             native=self.live._stream
             if native is not None and hasattr(native,"underruns"):
@@ -2395,3 +2481,7 @@ class ProConsoleTransport(ProjectMixerTransport):
         elif not self.live.running and not self._notice:
             self.status.setText(f"{len(self.view.selected)} pistas seleccionadas")
 
+
+    def cleanup(self):
+        if hasattr(self,"meter_timer"):self.meter_timer.stop()
+        return super().cleanup()

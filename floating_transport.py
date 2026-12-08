@@ -93,7 +93,7 @@ class FloatingTransport(QFrame):
                 # Una nueva ventana no debe seleccionar Voces por defecto.
                 self.track_select.setCurrentIndex(0)
                 self.track_select.setToolTip(
-                    "Selecciona una pista explícitamente; Play nunca elige Voces automáticamente")
+                    "Selecciona una pista explícitamente; Reproducir nunca elige Voces automáticamente")
                 self.track_select.currentTextChanged.connect(self._track_selection_changed)
             self.track_select.setMinimumWidth(125)
             selector.addWidget(self.track_select)
@@ -112,7 +112,7 @@ class FloatingTransport(QFrame):
                 self.sep_original.toggled.connect(
                     lambda selected:self.home._sep_listen.set_enabled("Original",selected))
         bar=QHBoxLayout();bar.setSpacing(5)
-        self.play=QPushButton("▶ Play",self)
+        self.play=QPushButton("▶ Reproducir",self)
         self.pause=QPushButton("Ⅱ",self)
         self.stop=QPushButton("■",self)
         for w in (self.play,self.pause,self.stop):
@@ -256,7 +256,7 @@ class FloatingTransport(QFrame):
                 number.setFixedWidth(57)
                 number.setText("−∞ dB")
                 meter.setToolTip(
-                    "Nivel RMS de "+channel+" medido sobre PCM real."
+                    "Pico PCM de "+channel+" medido sobre PCM real."
                     " Escala logarítmica -60 a 0 dBFS.")
                 vessel.addWidget(cell)
                 self.vus[channel]=meter
@@ -391,14 +391,17 @@ class FloatingTransport(QFrame):
         from PySide6.QtWidgets import QFileDialog
         from midi_to_audio_engine_options import soundfont_locations
         dirs=soundfont_locations(self.home.midi_to_audio)
-        dialog=QFileDialog(self,"Cargar banco SoundFont SF2",
-                           str(dirs[0] if dirs else Path.home()),"SoundFont SF2 (*.sf2)")
+        from route_memory import start,remember
+        title="Cargar banco SoundFont SF2";mask="SoundFont SF2 (*.sf2)"
+        initial=start(title,mask,"open",str(dirs[0] if dirs else Path.home()))
+        dialog=QFileDialog(self,title,initial,mask)
         dialog.setFileMode(QFileDialog.ExistingFile)
         if dirs:
             from PySide6.QtCore import QUrl
             dialog.setSidebarUrls([QUrl.fromLocalFile(str(p)) for p in dirs])
         if dialog.exec()!=QFileDialog.Accepted:return
         path=dialog.selectedFiles()[0]
+        remember(title,mask,"open",[path])
         try:
             self.piano_live.select_soundfont(path)
             # Banco compartido de la aplicación: MIDI→Audio puede usar
@@ -503,7 +506,7 @@ class FloatingTransport(QFrame):
         from preview_player import timecode
         live=self.piano_live
         running=live.running
-        self.play.setText("Ⅱ Reproduciendo" if running and not live.engine.paused else "▶ Play")
+        self.play.setText("Ⅱ Reproduciendo" if running and not live.engine.paused else "▶ Reproducir")
         self.play.setEnabled(True)
         self.pause.setEnabled(running)
         self.stop.setEnabled(running)
@@ -547,7 +550,7 @@ class FloatingTransport(QFrame):
             for name in rows:self.live.set_enabled(name,name in names)
         if not self.live.running:
             self.state.setText(
-                f"{len(names)} pistas listas · pulsa Play" if names
+                f"{len(names)} pistas listas · pulsa Reproducir" if names
                 else "Marca S en una o varias pistas")
         self.play.setEnabled(bool(names) and
                              (not self.live.running or self.live.paused))
@@ -588,7 +591,7 @@ class FloatingTransport(QFrame):
             name for name,row in self.home.track_rows.items()
             if row["path"] is not None and row["solo"].isChecked()
             and not row["mute"].isChecked()})
-        self.play.setText("▶ Play" if not live.running or live.paused
+        self.play.setText("▶ Reproducir" if not live.running or live.paused
                           else "Ⅱ Reproduciendo")
         self.play.setEnabled(bool(selected) and
                              (not live.running or live.paused))
@@ -663,7 +666,7 @@ class FloatingTransport(QFrame):
 
     @classmethod
     def meter_fraction(cls,amplitude):
-        """Medición real de RMS en escala logarítmica −60..0 dBFS."""
+        """Medición real de pico en escala logarítmica −60..0 dBFS."""
         level=cls._dbfs(amplitude)
         return max(0.,min(100.,(level+60.)*100/60))
 
@@ -706,8 +709,8 @@ class FloatingTransport(QFrame):
         # Porcentaje de RECORRIDO de escala dBFS, no % de amplitud.
         # Mostrar lectura física equivalente al dejar el puntero encima.
         number.setToolTip(
-            f"RMS: {(-60+max(0.,min(100.,float(value)))*.60):.1f} dBFS"
-            if value>0 else "RMS: −60 dBFS o menos / silencio")
+            f"Pico: {(-60+max(0.,min(100.,float(value)))*.60):.1f} dBFS"
+            if value>0 else "Pico: −60 dBFS o menos / silencio")
 
     def _player(self):
         if self.kind=="monitor" and hasattr(self.home,"record_review"):
@@ -880,7 +883,7 @@ class FloatingTransport(QFrame):
         listen.sync_catalog()
         live=listen.live
         playing=live.running and not live.paused
-        self.play.setText("Ⅱ Reproduciendo" if playing else "▶ Play")
+        self.play.setText("Ⅱ Reproduciendo" if playing else "▶ Reproducir")
         self.play.setEnabled(bool(listen.paths()) and not listen._busy)
         self.pause.setEnabled(live.running)
         self.stop.setEnabled(live.running or listen._busy)
@@ -893,27 +896,15 @@ class FloatingTransport(QFrame):
             self.timeline.setValue(round(1000*position/live.duration_ms))
             self.timeline.blockSignals(old)
         self._sync_sep_checks()
-        paths=listen.available()
-        left_power=0.;right_power=0.
-        gain=self.home.player.volume.value()/100.
+        # Real post-fader track peaks and post-sum master; never estimate
+        # the master by adding independent powers or applying gain twice.
+        track_peaks=live.track_peaks if playing else {}
         for name,meter in self.vus.items():
-            path=paths.get(name)
-            if playing and path is not None and name in listen.selected:
-                left,right=listen.meter_at(path,position/1000)
-                left_power+=left*left
-                right_power+=right*right
-                self._set_meter(meter,self.vu_labels[name],
-                                self.meter_fraction(max(left,right)*gain))
-            else:self._set_meter(meter,self.vu_labels[name],0)
-        # RMS por pista medido sobre el PCM; el agregado es aproximado y
-        # no sustituye al medidor PCM posterior a la suma de fases.
-        for channel,power in (("L",left_power),("R",right_power)):
-            meter=self.master_vus[channel]
-            self._set_meter(meter,self.master_labels[channel],
-                self.meter_fraction(min(1.,math.sqrt(power))*gain)
-                if playing else 0)
-            self.master_labels[channel].setToolTip(
-                "Nivel estimado a partir de RMS independientes; no pico de la suma.")
+            left,right=track_peaks.get(name,(0.,0.))
+            self._set_meter(meter,self.vu_labels[name],self.meter_fraction(max(left,right)))
+        peaks=live.master_peaks if playing else (0.,0.)
+        for channel,peak in zip(("L","R"),peaks):
+            self._set_meter(self.master_vus[channel],self.master_labels[channel],self.meter_fraction(peak))
         return
 
     def _midi_browser(self):
@@ -930,7 +921,7 @@ class FloatingTransport(QFrame):
             listen.stop()
         selected=listen.selected()
         running=live.running
-        self.play.setText("Ⅱ Reproduciendo" if running and not live.paused else "▶ Play")
+        self.play.setText("Ⅱ Reproduciendo" if running and not live.paused else "▶ Reproducir")
         self.play.setEnabled(bool(selected))
         self.pause.setEnabled(running)
         self.stop.setEnabled(running)
@@ -941,9 +932,9 @@ class FloatingTransport(QFrame):
             old=self.timeline.blockSignals(True)
             self.timeline.setValue(round(1000*position/live.duration_ms))
             self.timeline.blockSignals(old)
-        value=self.meter_fraction(live.last_mix_level) if running and not live.paused else 0
-        for channel in ("L","R"):
-            self._set_meter(self.vus[channel],self.vu_labels[channel],value)
+        peaks=live.master_peaks if running and not live.paused else (0.,0.)
+        for channel,peak in zip(("L","R"),peaks):
+            self._set_meter(self.vus[channel],self.vu_labels[channel],self.meter_fraction(peak))
 
     def refresh(self):
         if self.kind=="piano":
@@ -959,7 +950,7 @@ class FloatingTransport(QFrame):
                      and not player._paused)
         self.play.setText(("Ⅱ" if playing else "▶") if
                           self.objectName()=="dockedWaveTransport" else
-                          ("Ⅱ Reproduciendo" if playing else "▶ Play"))
+                          ("Ⅱ Reproduciendo" if playing else "▶ Reproducir"))
         self.play.setEnabled(self._selected_source() is not None and
                              not (self.kind=="sep" and self.home._sep_listen._busy))
         self.pause.setEnabled(bool(player and (player._qt_active or player._play_process)))
@@ -976,9 +967,7 @@ class FloatingTransport(QFrame):
         if playing and player is not None:
             vu=getattr(player,"_measured_vu",None)
             if vu is not None and vu.levels:
-                index=min(len(vu.levels)-1,max(0,int(player._position()/100)))
-                gain=player.volume.value()/100.
-                level=tuple(max(0.,v*gain) for v in vu.levels[index][:2])
+                level=vu.sample_at(player._position())[2:]
         if self.kind=="tracks":
             # Esta ventana es un selector de stems, no otro mezclador VU.
             # Los medidores y faders permanecen en el módulo Mezclador.
@@ -1029,7 +1018,7 @@ class FloatingTransport(QFrame):
                 if audible and self.kind=="drums":
                     module=self.home._drum_module
                     gain=module.studio.channels[name]["gain"] if module else 0
-                    scaling=min(1.5,10**(gain/20))
+                    scaling=1.
                 self._set_meter(
                     meter,self.vu_labels[name],
                     self.meter_fraction(max(level)*scaling) if audible else 0)
@@ -1043,9 +1032,10 @@ class FloatingTransport(QFrame):
                     readout.setText(
                         f"{db:.0f} dB" if db>=-60 else "−∞ dB")
 
-    def cleanup(self):
+    def cleanup(self, dispose=False):
         if self.kind=="piano":
-            self.piano_live.stop()
+            if dispose:self.piano_live.close(wait=False)
+            else:self.piano_live.stop()
             self.home.piano_preview.playhead_tick=None
             self.home.piano_preview.update()
         if self.kind=="mixer":

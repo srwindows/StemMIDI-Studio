@@ -78,8 +78,8 @@ class ProConsoleEngine(LowLatencyStemMixer):
         self._channel_controls={}
         self._channel_filters={}
         self._filter_state={}
-        self._bus_levels={i:1. for i in range(1,17)}
-        self.bus_peaks={i:(0.,0.) for i in range(1,17)}
+        self._bus_levels={i:1. for i in range(1,33)}
+        self.bus_peaks={i:(0.,0.) for i in range(1,33)}
         self._fx_reverb=np.zeros((4800,2),np.float32)
         self._fx_delay=np.zeros((12480,2),np.float32)
         self._fx_reverb_offset=0
@@ -91,6 +91,20 @@ class ProConsoleEngine(LowLatencyStemMixer):
         self._record_thread=None
         self._record_wavs={}
         self.record_directory=None
+        self._limiter_gain=1.0
+        self._meter_pending={}
+        self._meter_pending_bus={}
+        self._meter_pending_master=(0.,0.)
+
+    def drain_meter_peaks(self):
+        """Picos PCM acumulados entre cuadros: no perder transitorios de 10 ms."""
+        peaks=self._meter_pending
+        buses=self._meter_pending_bus
+        master=self._meter_pending_master
+        self._meter_pending={}
+        self._meter_pending_bus={}
+        self._meter_pending_master=(0.,0.)
+        return peaks,master,buses
 
     def _make_command(self,start_ms):
         command=super()._make_command(start_ms)
@@ -108,7 +122,7 @@ class ProConsoleEngine(LowLatencyStemMixer):
             cfg[key]=max(-1.,min(1.,float(cfg[key])))
         for key in ("send","delay","gate","compress","saturation"):
             cfg[key]=max(0.,min(1.,float(cfg[key])))
-        cfg["bus"]=max(1,min(16,int(cfg["bus"])))
+        cfg["bus"]=max(0,min(32,int(cfg["bus"])))
         for key in ("solo","arm","eq_on"):
             cfg[key]=bool(cfg[key])
         changed=any(cfg[k]!=self._channel_controls.get(name,DEFAULT_CHANNEL).get(k)
@@ -129,7 +143,7 @@ class ProConsoleEngine(LowLatencyStemMixer):
         return dict(self._channel_controls.get(name,DEFAULT_CHANNEL))
 
     def set_bus_level(self,index,volume):
-        if not 1<=int(index)<=16:return
+        if not 1<=int(index)<=32:return
         self._bus_levels={**self._bus_levels,
                           int(index):max(0.,min(1.5,float(volume)))}
 
@@ -221,7 +235,7 @@ class ProConsoleEngine(LowLatencyStemMixer):
             direct+=outbus[index]
             bus_peaks[index]=(float(np.max(np.abs(outbus[index][:,0]))),
                               float(np.max(np.abs(outbus[index][:,1]))))
-        self.bus_peaks={i:bus_peaks.get(i,(0.,0.)) for i in range(1,17)}
+        self.bus_peaks={i:bus_peaks.get(i,(0.,0.)) for i in range(1,33)}
         if not np.any(next_gains) and not np.any(previous):
             # Mute TOTAL: evitar que la cola del FX deje voz audible.
             self._fx_reverb.fill(0)
@@ -239,14 +253,39 @@ class ProConsoleEngine(LowLatencyStemMixer):
             ring[indices]=src+delayed*feedback
             direct+=delayed*mix
             setattr(self,attr,(pos+frames)%len(ring))
-        active=max(1.,float(np.count_nonzero(next_gains)))
-        direct*=self._master_volume/math.sqrt(active)
+        # Mezcla de ganancia unidad: los seis stems reconstruyen el original.
+        # No reducir 1/sqrt(N): alteraba entre -8 y -12 dB la mezcla real.
+        # No normalizar cada bloque: esa ganancia variable bombeaba la señal.
+        direct*=self._master_volume
         peak=float(np.max(np.abs(direct)))
-        if peak>.95:direct*=.95/peak
+        wanted=min(1.,.985/peak) if peak>0. else 1.
+        if wanted<self._limiter_gain:
+            self._limiter_gain=wanted
+        else:
+            # Recuperación suave ~0.5 s; no subir/bajar cada 10 ms.
+            self._limiter_gain=min(wanted,self._limiter_gain+.013)
+        if self._limiter_gain<1.:
+            direct*=self._limiter_gain
+        # Protección solo para picos fuera del rango después de una
+        # transición extrema; nunca aplica compresión si el mix < -0.13 dBFS.
+        np.clip(direct,-.985,.985,out=direct)
         outdata[:,:2]=direct
         self.track_peaks=peaks
         maxes=np.max(np.abs(direct),axis=0)
         self.master_peaks=(float(maxes[0]),float(maxes[1]))
+        # Acumular en lugar de mostrar únicamente el último bloque de
+        # 512 muestras: 30 FPS de interfaz con picos completos reales.
+        pending=self._meter_pending
+        for name,pair in peaks.items():
+            old=pending.get(name,(0.,0.))
+            pending[name]=(max(old[0],pair[0]),max(old[1],pair[1]))
+        pm=self._meter_pending_master
+        self._meter_pending_master=(max(pm[0],self.master_peaks[0]),
+                                    max(pm[1],self.master_peaks[1]))
+        pb=self._meter_pending_bus
+        for number,pair in self.bus_peaks.items():
+            old=pb.get(number,(0.,0.))
+            pb[number]=(max(old[0],pair[0]),max(old[1],pair[1]))
         self.last_mix_level=float(np.max(maxes))
         self._frames_played+=frames
         self.blocks+=1
@@ -329,7 +368,11 @@ class ProConsoleEngine(LowLatencyStemMixer):
     def stop(self):
         self.stop_recording()
         super().stop()
-        self.bus_peaks={i:(0.,0.) for i in range(1,17)}
+        self._limiter_gain=1.0
+        self._meter_pending={}
+        self._meter_pending_bus={}
+        self._meter_pending_master=(0.,0.)
+        self.bus_peaks={i:(0.,0.) for i in range(1,33)}
         self._filter_state.clear()
         self._fx_reverb.fill(0)
         self._fx_delay.fill(0)

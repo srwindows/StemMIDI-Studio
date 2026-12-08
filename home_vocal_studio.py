@@ -632,8 +632,11 @@ QFrame#vocalHomeStudio QPushButton#vocalPrimary {
             self.feedback.setText("Archivo de audio no admitido.")
             return False
         try:
+            from console_audio_engine import ffmpeg_executable
+            probe=Path(ffmpeg_executable()).with_name("ffprobe")
+            ffprobe=str(probe) if probe.is_file() else "ffprobe"
             info=subprocess.run([
-                "ffprobe","-v","error","-select_streams","a:0",
+                ffprobe,"-v","error","-select_streams","a:0",
                 "-show_entries","stream=sample_rate",
                 "-show_entries","format=duration",
                 "-of","json",str(source)],

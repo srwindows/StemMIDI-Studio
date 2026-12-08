@@ -6,7 +6,7 @@ from collections import deque
 from pathlib import Path
 import numpy as np
 from PySide6.QtCore import Qt,QTimer,QRectF,QPointF,QSignalBlocker,QEvent
-from PySide6.QtGui import QPainter,QPen,QColor,QFont,QImage
+from PySide6.QtGui import QPainter,QPen,QColor,QFont,QImage,QPolygonF,QPainterPath,QLinearGradient
 from PySide6.QtWidgets import (
     QWidget,QFrame,QDialog,QPushButton,QLabel,QVBoxLayout,QHBoxLayout,
     QFormLayout,QSlider,QScrollArea,QMessageBox,QInputDialog,
@@ -140,6 +140,11 @@ class ParallelMixerDashboard(QWidget):
         self._bus=np.zeros((1024,2),np.float32)
         self._columns=deque(maxlen=136)
         self._bands=np.zeros(16,np.float32)
+        self._spectrum=np.zeros(96,np.float32)
+        self._window=np.hanning(4096).astype(np.float32)
+        self._fft_freqs=np.fft.rfftfreq(4096,1./48000)
+        self._fft_edges=np.geomspace(20.,20000.,97)
+        self._last_wave_gain={"dry":1.,"bus":1.}
         self._drag_eq=False
         self.setMinimumHeight(218)
         self.setObjectName('parallelMixerAudioDashboard')
@@ -155,14 +160,29 @@ class ParallelMixerDashboard(QWidget):
         from collections import deque as _dq
         self._dry=self._snapshot(self.engine.source_scope.get(self.channel))
         self._bus=self._snapshot(self.engine.bus_scope.get(self.bus_index))
+        # Zoom solo visual, nunca se aplica al motor PCM ni a los vumetros.
+        for key,arr in (("dry",self._dry),("bus",self._bus)):
+            peak=float(np.quantile(np.abs(arr),.995)) if arr.size else 0.
+            requested=min(18.,max(1.,.80/max(.025,peak)))
+            prior=self._last_wave_gain[key]
+            self._last_wave_gain[key]=prior*.80+requested*.20
         frames=self._bus
         # Espectro real del bus activo: 16 bandas logarítmicas, 20 Hz–20 kHz.
         data=np.mean(frames[-4096:],axis=1)
         work=np.zeros(4096,np.float32)
         work[-len(data):]=data
-        win=np.hanning(4096)
-        spectrum=np.abs(np.fft.rfft(work*win))/max(1,win.sum()/2)
-        freqs=np.fft.rfftfreq(4096,1./48000)
+        spectrum=np.abs(np.fft.rfft(work*self._window))/max(1.,self._window.sum()/2)
+        freqs=self._fft_freqs
+        logspec=np.zeros(96,np.float32)
+        boundaries=np.searchsorted(freqs,self._fft_edges)
+        for i in range(96):
+            lo=min(len(spectrum)-1,int(boundaries[i]))
+            hi=min(len(spectrum),max(lo+1,int(boundaries[i+1])))
+            logspec[i]=np.max(spectrum[lo:hi],initial=0.)
+        dbspec=20*np.log10(logspec+1e-8)
+        target=np.clip((dbspec+84.)/78.,0.,1.)
+        self._spectrum=np.maximum(target,
+            self._spectrum*.80+target*.20).astype(np.float32)
         edges=np.geomspace(20.,20000.,17)
         b=[]
         for k in range(16):
@@ -191,34 +211,50 @@ class ParallelMixerDashboard(QWidget):
         return left,right
 
     def _draw_wave(self,p,rect,a,title,color):
-        p.fillRect(rect,QColor('#081f32'))
+        p.fillRect(rect,QColor('#071a2b'))
         p.setPen(QColor('#a7dfeb'))
         p.setFont(QFont('Sans',8,QFont.Bold))
-        p.drawText(QRectF(rect.x()+5,rect.y()+3,rect.width()-9,15),
-                   Qt.AlignLeft|Qt.AlignVCenter,title)
-        top=rect.y()+20; plot=max(12,rect.height()-23)
-        p.setPen(QPen(QColor('#203c4d'),1))
-        for j in (1,2,3):
-            y=int(top+plot*j/4)
-            p.drawLine(int(rect.x()+3),y,int(rect.right()-3),y)
-        length=int(rect.width()-8)
-        if length<2 or a.size==0:return
-        # Reducción vectorizada: evita cientos de llamadas Python/numpy
-        # por cada onda y libera CPU/GIL para el callback de audio.
-        if length<=len(a):
-            starts=np.linspace(0,len(a)-1,length,dtype=np.intp)
-            amp=np.maximum.reduceat(np.abs(a),starts,axis=0).T
-        else:
-            indices=np.linspace(0,len(a)-1,length,dtype=np.intp)
-            amp=np.abs(a[indices]).T
-        for channel,c in ((0,color),(1,'#eeb860')):
-            p.setPen(QPen(QColor(c),1))
-            cy=top+plot*(.27 if channel==0 else .75)
-            scale=plot*.22
-            for k,value in enumerate(amp[channel]):
-                dy=max(0,int(min(scale,value*scale)))
-                x=int(rect.x()+4+k)
-                p.drawLine(x,int(cy-dy),x,int(cy+dy))
+        is_bus=title.startswith('BUS ')
+        gain=self._last_wave_gain["bus" if is_bus else "dry"]
+        p.drawText(QRectF(rect.x()+5,rect.y()+3,rect.width()-12,15),
+                   Qt.AlignLeft|Qt.AlignVCenter,title+f"  ·  VISTA ×{gain:.1f}")
+        top=rect.y()+19
+        plot=max(8.,rect.height()-22.)
+        width=max(2,min(900,int(rect.width()-8)))
+        height=max(8,int(plot))
+        # Rasterización vectorizada de PCM bipolar: min/max CON SIGNO
+        # de cada columna real. Evita ~5000 objetos QPointF por frame.
+        rgba=np.zeros((height,width,4),dtype=np.uint8)
+        coords=np.arange(height)[:,None]
+        if a.size and len(a)>=2:
+            indices=np.linspace(0,len(a)-1,width,dtype=np.intp)
+            samples=a
+            for channel,c in ((0,color),(1,'#f2b96a')):
+                lane=samples[:,channel]
+                if len(lane)>=width:
+                    upper=np.maximum.reduceat(lane,indices)
+                    lower=np.minimum.reduceat(lane,indices)
+                else:
+                    upper=lower=lane[indices]
+                center=height*(.26 if channel==0 else .75)
+                scale=height*.22
+                y1=np.clip(np.floor(center-np.minimum(1.,upper*gain)*scale),
+                           0,height-1).astype(np.int32)
+                y2=np.clip(np.ceil(center-np.maximum(-1.,lower*gain)*scale),
+                           0,height-1).astype(np.int32)
+                inside=(coords>=y1[None,:]) & (coords<=y2[None,:])
+                tint=QColor(c)
+                rgba[inside,0]=tint.red()
+                rgba[inside,1]=tint.green()
+                rgba[inside,2]=tint.blue()
+                rgba[inside,3]=175
+        img=QImage(rgba.data,width,height,rgba.strides[0],
+                   QImage.Format_RGBA8888)
+        p.drawImage(QRectF(rect.x()+4.,top,width,height),img)
+        for center in (top+height*.26,top+height*.75):
+            p.setPen(QPen(QColor('#30536b'),.6))
+            p.drawLine(int(rect.x()+3),int(center),
+                       int(rect.right()-3),int(center))
         p.setPen(QPen(QColor('#2c6980'),1))
         p.drawRect(rect.adjusted(0,0,-1,-1))
 
@@ -233,11 +269,30 @@ class ParallelMixerDashboard(QWidget):
         top=rect.y()+23; bottom=rect.bottom()-20
         height=max(8,bottom-top)
         gains=self.engine.eq16[self.bus_index]
+        # Espectro FFT en curva continua con relleno, 96 frecuencias reales.
+        spectrum=self._spectrum
+        path=QPainterPath()
+        path.moveTo(x0,bottom)
+        for i,value in enumerate(spectrum):
+            x=x0+i*span/max(1,len(spectrum)-1)
+            y=bottom-float(value)*height
+            path.lineTo(x,y)
+        path.lineTo(x0+span,bottom)
+        path.closeSubpath()
+        grad=QLinearGradient(x0,top,x0,bottom)
+        grad.setColorAt(0,QColor(104,244,207,190))
+        grad.setColorAt(.5,QColor(30,174,209,130))
+        grad.setColorAt(1,QColor(18,91,130,45))
+        p.setPen(QPen(QColor('#4fead6'),1.15))
+        p.setBrush(grad)
+        p.drawPath(path)
+        p.setBrush(Qt.NoBrush)
         for j in range(16):
             x=x0+(j+.5)*span/16
             magnitude=self._bands[j]
             bh=max(1,magnitude*height)
-            color=QColor('#4ff0cb' if magnitude<.7 else '#f1bd68')
+            color=QColor('#42d9dd' if magnitude<.7 else '#f1bd68')
+            color.setAlpha(48)
             p.fillRect(QRectF(x-span/42,bottom-bh,max(2,span/21),bh),color)
             # Marcador blanco editable: posición +/-12 dB en 16 filtros reales.
             eq_y=top+(12.-gains[j])/24.*height

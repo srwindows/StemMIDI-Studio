@@ -401,10 +401,10 @@ class ContextHelp(QObject):
         self._app=QApplication.instance()
         self._app.installEventFilter(self)
         self.populate()
-        # Algunos widgets terminan de construirse al finalizar el arranque.
-        # Un segundo barrido ÚNICO los cubre, sin el bloqueo periódico.
-        QTimer.singleShot(0,self.populate)
-        # Los demás se actualizan al mostrarse (QEvent.Show).
+        # No repetir el barrido completo en el primer ciclo de Qt:
+        # con miles de widgets causaba 2,2 s de bloqueo en la reproducción.
+        # Los nuevos widgets se documentan al mostrarse (QEvent.Show),
+        # sin bloquear el transporte.
         self.dynamic=None
 
     def _belongs(self,obj):
@@ -549,6 +549,7 @@ class ContextHelp(QObject):
                     tabs.setTabToolTip(i,"Muestra las herramientas y los ajustes de «"
                                        +tabs.tabText(i)+"».")
         for obj in self.root.findChildren(QWidget):
+            if not obj.isVisible():continue
             if not _candidate(obj) or isinstance(obj,QTabBar):
                 continue
             if obj.objectName()=="qt_spinbox_lineedit":
@@ -597,11 +598,12 @@ class ContextHelp(QObject):
         # PySide6 aún no ha terminado de construir widgets como QHeaderView.
         # Envolverlos como QWidget aquí desestabiliza el explorador de archivos.
         # Cada control se documenta en su evento Show, con tipo ya establecido.
-        if typ==QEvent.Show and self._belongs(obj) and _candidate(obj):
+        if typ==QEvent.Show and _candidate(obj) and self._belongs(obj):
             # Todo control mostrado conserva su descripción profesional.
-            if not isinstance(obj,QTabBar):
-                # Cambiar de pestaña no debe analizar cientos de hijos.
+            if not isinstance(obj,QTabBar) and not obj.property('_stem_help_decorated'):
+                # La descripción profesional dinámica se calcula al pasar el cursor.
                 self._decorate_new_subtree(obj,recursive=False)
+                obj.setProperty('_stem_help_decorated',True)
         if typ==QEvent.ToolTip and self._belongs(obj):
             if not self.enabled:
                 # Desactivado: no mostrar tampoco el tooltip nativo de Qt.

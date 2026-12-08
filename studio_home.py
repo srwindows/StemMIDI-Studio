@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QWidget, QFrame, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QComboBox,
     QPushButton, QCheckBox, QSlider, QDial, QSpinBox, QScrollArea, QTableWidget,
     QTableWidgetItem, QHeaderView, QStackedWidget, QSizePolicy, QAbstractItemView,
-    QMessageBox, QFileDialog
+    QMessageBox, QFileDialog, QApplication
 )
 
 AUDIO={".wav",".mp3",".flac",".ogg",".m4a",".aac",".wma",".aif",".aiff"}
@@ -218,11 +218,13 @@ class WaveCanvas(QWidget):
         self.processor=None
         if proc is None:return
         try:
-            proc.blockSignals(True)
             if proc.state()!=QProcess.NotRunning:
+                try:proc.finished.disconnect()
+                except (RuntimeError,TypeError):pass
+                proc.setParent(QApplication.instance())
+                proc.finished.connect(proc.deleteLater)
                 proc.kill()
-                proc.waitForFinished(2000)
-            proc.deleteLater()
+            else:proc.deleteLater()
         except RuntimeError:
             pass
 
@@ -459,6 +461,7 @@ class StemMeter(QWidget):
         self.setMinimumHeight(90)
         self.setToolTip("VU vertical del Monitor · escala −60 a 0 dBFS")
     def set_level(self,value):
+        if value==0 and self.level==0 and not any(self._ballistics.shown) and not any(self._ballistics.held):return
         self.level=max(0.,min(1.,float(value)))
         # Entrada anterior: recorrido de escala dBFS [0..1], no PCM.
         amplitude=from_percent(self.level*100)
@@ -1529,6 +1532,9 @@ class StudioHome(QWidget):
         self.selected_midi=None
         self._known_state=None
         self._result_duration_cache={}
+        from result_duration_probe import ResultDurationProbe
+        self._duration_probe=ResultDurationProbe(self)
+        self._duration_probe.ready.connect(self._duration_ready)
         self._pause=False
         self._mix_levels={}
         self._mix_pending_changes=set()
@@ -1551,7 +1557,7 @@ class StudioHome(QWidget):
         self._wave_overview_last=0.
         self.wave_follow_timer=QTimer(self)
         self.wave_follow_timer.setTimerType(Qt.PreciseTimer)
-        self.wave_follow_timer.setInterval(16)
+        self.wave_follow_timer.setInterval(33)
         self.wave_follow_timer.timeout.connect(self._sync_wave_playhead)
         self.wave_follow_timer.start()
 
@@ -2447,7 +2453,7 @@ class StudioHome(QWidget):
         self.volume_icon=label("◖))")
         self.master_volume=QSlider(Qt.Horizontal)
         self.master_volume.setRange(0,100)
-        self.master_volume.setValue(85)
+        self.master_volume.setValue(100)
         self.master_volume.valueChanged.connect(lambda v:self.player.volume.setValue(v)
               if self.player is not None else None)
         for b in (self.play_btn,self.stop_btn_audio,self.pause_btn_audio):
@@ -3114,7 +3120,7 @@ class StudioHome(QWidget):
             self.listen_processed.setChecked(False)
             self.listen_processed.setEnabled(False)
             self.listen_processed.setToolTip(
-                "La música ya sale por el dispositivo elegido. Reenviarla a otra salida "
+                "La música ya sale por el GM. Reenviarla a otra salida "
                 "crearía eco y realimentación al capturar audio del sistema.")
         else:
             self.listen_processed.setEnabled(True)
@@ -3252,14 +3258,22 @@ class StudioHome(QWidget):
         self.apply_stem_visibility()
 
     def apply_stem_visibility(self):
-        # El modelo Demucs genera todas sus salidas conjuntamente.
-        # Las casillas deciden cuáles quedan marcadas para guardar;
-        # las demás siguen disponibles, sin borrarse del área temporal.
+        # El filtro por familias de Inicio SOLO aplica a los modelos que
+        # generan stems instrumentales. No debe desmarcar la salida estéreo
+        # Izquierdo/Derecho, que NO pertenece a las familias de Demucs.
+        profile=self.workbench.separator.profile.currentText().casefold()
+        if '2 canales originales' in profile:
+            return
         for line in self.workbench.sep_results.lines:
+            if line.path.stem.casefold() in ('canal_izquierdo','canal_derecho'):
+                continue
             category=self._stem_for(line.path)
+            check=self.stem_checks.get(category)
+            if check is None:
+                continue
             line.checked.setChecked(
                 self._stem_selection.get(category,True) and
-                self.stem_checks.get(category).isChecked())
+                check.isChecked())
 
     def run_separation(self):
         sep=self.workbench.separator
@@ -3467,24 +3481,21 @@ class StudioHome(QWidget):
         player=self.player
         observed=getattr(player,"_measured_vu",None) if player else None
         active=bool(player and (player._qt_active or player._play_process is not None)
-                    and not player._paused and observed and observed.levels)
+                    and not player._paused and observed and (observed.levels or getattr(player,"_live_midi",None)))
         sample=(0.,0.,0.,0.)
         if active:
-            index=int(max(0,player._position())/100)
-            if 0<=index<len(observed.levels):
-                gain=player.volume.value()/100.
-                sample=tuple(max(0.,min(1.,float(x)*gain))
-                             for x in observed.levels[index])
+            sample=observed.sample_at(player._position())
         self.result_vu.set_levels(*sample)
         playing=bool(player and (player._qt_active or player._play_process is not None)
                     and not player._paused)
         # Mantener visible con audio activo, y resetear al detenerlo.
         # Con candado cerrado Resultados es SOLO archivos y transporte.
         self.result_vu.setVisible(self._is_float(self.result_card))
-        self.result_vu_caption.setText(
-            ("VU L/R · RMS/Peak PCM real" if playing else "VU L/R · Detenido")
+        caption=(
+            ("VU L/R · pico PCM real" if playing else "VU L/R · Detenido")
             + (" · MIDI sintetizado" if player and player.current_file and
                Path(player.current_file).suffix.lower() in MIDI else ""))
+        if self.result_vu_caption.text()!=caption:self.result_vu_caption.setText(caption)
         return sample
 
     def file_selected(self):
@@ -4206,7 +4217,7 @@ class StudioHome(QWidget):
         value=src.currentData()
         index=next((i for i in range(self.midi_preset.count())
                     if self.midi_preset.itemData(i)==value),-1)
-        if index>=0:
+        if index>=0 and self.midi_preset.currentIndex()!=index:
             before=self.midi_preset.blockSignals(True)
             self.midi_preset.setCurrentIndex(index)
             self.midi_preset.blockSignals(before)
@@ -4297,13 +4308,15 @@ class StudioHome(QWidget):
                 sources=[project/"backup"]
             for folder in sources:
                 if folder.is_dir():
-                    for saved in folder.iterdir() if layout_active(project) else folder.rglob("*"):
+                    from task_staging import inside
+                    for saved in folder.rglob("*"):
                         if (saved.is_file() and not saved.is_symlink()
+                            and inside(saved,project)
                             and saved.suffix.lower() in (AUDIO | MIDI)):
                             path_list.append(saved)
             recorded=project/"grabaciones"
             if recorded.is_dir():
-                for audio in recorded.iterdir():
+                for audio in recorded.rglob("*"):
                     if (audio.is_file() and not audio.is_symlink()
                         and audio.suffix.lower() in AUDIO):
                         path_list.append(audio)
@@ -4367,14 +4380,42 @@ class StudioHome(QWidget):
                     selection.select(self.files.model().index(row,0),
                         QItemSelectionModel.Select|QItemSelectionModel.Rows)
         elif old is None and paths:
-            self.files.selectRow(0)
+            if getattr(self.main,"_restoring_project",False):
+                blocked=self.files.blockSignals(True)
+                self.files.selectRow(0)
+                self.files.blockSignals(blocked)
+            else:
+                self.files.selectRow(0)
         results=getattr(self.main,"results_tab",None)
         if results is not None and hasattr(results,"refresh"):
             results.refresh(paths)
-        if self.files.currentRow()>=0:
+        if getattr(self.main,"_restoring_project",False):
+            # Ya están visibles todas las filas; el usuario elegirá qué
+            # archivo preescuchar. No bloquear la apertura con ffprobe.
+            self._request_result_metadata(None)
+        elif self.files.currentRow()>=0:
             self.file_selected()
         else:
             self._request_result_metadata(None)
+
+    def _duration_ready(self,key,value):
+        # A result from an old project or replaced file may not repaint it.
+        path=Path(key[0])
+        try:
+            st=path.stat()
+            if key!=(str(path),st.st_dev,st.st_ino,st.st_size,
+                     st.st_mtime_ns,st.st_ctime_ns):return
+        except (OSError,ValueError):return
+        if len(self._result_duration_cache)>1024:self._result_duration_cache.clear()
+        self._result_duration_cache[key]=value
+        for row in range(self.files.rowCount()):
+            item=self.files.item(row,0)
+            if item is not None and str(item.data(Qt.UserRole))==str(path):
+                duration=self.files.item(row,2)
+                if duration is not None:duration.setText(value)
+        if self.selected_file==path and not (self.player and (
+                self.player._qt_active or self.player._play_process is not None)):
+            self.audio_progress.setText(f"00:00 / {value}" if value!="—" else "00:00 / 00:00")
 
     def _result_duration(self,path):
         # ffprobe es caro y durante la apertura el mismo archivo se dibuja
@@ -4395,12 +4436,16 @@ class StudioHome(QWidget):
                 result=f"{int(val//60):02d}:{int(val%60):02d}"
             except (OSError,ValueError,EOFError):pass
         else:
+            # SoundFile reads supported headers; other formats are probed
+            # asynchronously, never one blocking process per GUI row.
+            val=0.
             try:
-                from audio_import import probe_audio
-                info=probe_audio(path)
-                val=float(info.get("duration",0))
-                if val:result=f"{int(val//60):02d}:{int(val%60):02d}"
-            except (OSError,ValueError,AttributeError,TypeError):pass
+                import soundfile as sf
+                val=float(sf.info(str(path)).duration)
+            except (OSError,ValueError,RuntimeError,AttributeError,TypeError):
+                self._duration_probe.request(key)
+                return "—"
+            if val>0:result=f"{int(val//60):02d}:{int(val%60):02d}"
         # Una cota protege la aplicación de crecer indefinidamente.
         if len(cache)>1024:cache.clear()
         cache[key]=result
@@ -4455,7 +4500,12 @@ class StudioHome(QWidget):
             self.overview.set_file(audio)
             self.wave_title.setText(audio.name if audio else "Sin audio seleccionado")
             if self.files.currentRow()<0 and paths:
-                self.files.selectRow(len(paths)-1)
+                if getattr(self.main,"_restoring_project",False):
+                    blocked=self.files.blockSignals(True)
+                    self.files.selectRow(len(paths)-1)
+                    self.files.blockSignals(blocked)
+                else:
+                    self.files.selectRow(len(paths)-1)
         self._update_buttons()
         compositor=getattr(self.main,"composer_tab",None)
         if compositor is not None and not compositor._loading_refresh:
@@ -4562,12 +4612,14 @@ class StudioHome(QWidget):
         # Estado exacto siempre sincronizado; rasterizar miniatura solo
         # cuando toque su próximo fotograma (20 Hz).
         self.overview.cursor=fraction
-        if now-self._wave_overview_last>=.05:
+        if running and self.overview.isVisible() and now-self._wave_overview_last>=.05:
             self.overview.update()
             self._wave_overview_last=now
 
     def _tick(self):
-        self.refresh()
+        now=time.monotonic()
+        if now-getattr(self,"_last_idle_refresh",0)>=3.0:
+            self._last_idle_refresh=now;self.refresh()
         self._sync_player()
         self._sync_wave_playhead()
         sample=self._sync_result_vu()
@@ -4586,9 +4638,9 @@ class StudioHome(QWidget):
                 active_category="Piano"
             # Sin instrumento conocido no atribuir arbitrariamente su nivel
             # a un canal; el VU estéreo de Resultados sí lo mostrará.
-        rms=max(sample[:2])
-        db=20*math.log10(max(1e-8,rms))
-        value=max(0.,min(1.,(db+60)/60)) if rms>0 else 0.
+        peak=max(sample[2:])
+        db=20*math.log10(max(1e-8,peak))
+        value=max(0.,min(1.,(db+60)/60)) if peak>0 else 0.
         for name,details in self.mixer_rows.items():
             details["meter"].set_level(value if active_category==name else 0.)
 

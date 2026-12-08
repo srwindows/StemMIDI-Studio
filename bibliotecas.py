@@ -197,7 +197,7 @@ class ResultsWindow(QDialog):
         row.addStretch()
         layout.addLayout(row)
 
-    def refresh(self):
+    def refresh(self,autopreview=True):
         workspace=getattr(self,"workspace",None)
         if workspace is None:
             # Ventana independiente: biblioteca histórica, como antes.
@@ -270,12 +270,16 @@ class ResultsWindow(QDialog):
                 elif not wanted and self.focus_folder and Path(folder)==self.focus_folder:
                     wanted=item
             parent.setExpanded(True)
-        self.tree.blockSignals(False)
+        # En la restauración mostrar el catálogo ANTES de lanzar ffprobe,
+        # render MIDI o decodificadores. La preescucha carga al seleccionar.
         if wanted:self.tree.setCurrentItem(wanted)
-        elif first:
-            self.tree.setCurrentItem(first.child(0) or first)
+        elif first:self.tree.setCurrentItem(first.child(0) or first)
+        self.tree.blockSignals(False)
+        if autopreview and self.tree.currentItem() is not None:
+            self.on_item_change(self.tree.currentItem(),None)
+        elif not autopreview or not first:
+            self.preview.clear()
         self.count.setText(f"{count} archivo(s) · {len(data)} trabajo(s) encontrados")
-        if not first:self.preview.clear()
 
     def current_path(self):
         item=self.tree.currentItem()

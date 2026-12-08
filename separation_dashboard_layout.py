@@ -80,7 +80,7 @@ def install(main):
 
     run.heading.setText("04 · PROCESAR AUDIO")
     run.body.setContentsMargins(9,5,9,7)
-    tools.heading.setText("05 · DESHACER, REHACER Y RESET")
+    tools.heading.setText("05 · DESHACER, REHACER Y RESTABLECER")
     tools.body.setContentsMargins(10,6,10,8)
     activity.heading.setText("06 · ACTIVIDAD DEL MOTOR")
     activity.body.setContentsMargins(10,6,10,8)
@@ -101,7 +101,7 @@ def install(main):
         btn.hide()
     undo=QPushButton("↶ Deshacer")
     redo=QPushButton("↷ Rehacer")
-    reset=QPushButton("Reset")
+    reset=QPushButton("Restablecer")
     undo.setToolTip("Deshacer el último cambio de opciones de separación.")
     redo.setToolTip("Rehacer un cambio de opciones deshecho.")
     reset.setToolTip("Restablecer los parámetros y la selección de pistas; conserva archivos.")
@@ -268,7 +268,7 @@ def install(main):
                 # y esconden el transporte/las acciones debajo de pantalla.
                 header.setVisible(sep.width()>=930)
                 desc.setVisible(sep.width()>=930)
-                tools.heading.setText("05 · DESHACER, REHACER Y RESET")
+                tools.heading.setText("05 · DESHACER, REHACER Y RESTABLECER")
                 run.heading.setText("04 · PROCESAR AUDIO")
                 sep.go.setText("Separar pistas")
                 listen=sep.source_preview

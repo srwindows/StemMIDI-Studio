@@ -151,6 +151,32 @@ class TaskStorage:
         self.saved_exports={}
         self.versions=[]
         self.restore()
+        self._restore_saved_project_outputs()
+
+    def _restore_saved_project_outputs(self):
+        """Mostrar también archivos finales de sesiones anteriores.
+
+        Las tareas pendientes existentes siguen intactas. Solo se indexan
+        archivos reales del módulo del proyecto activo, nunca de backup global.
+        """
+        if not self.project_dir:
+            return
+        from project_layout import module_dir
+        final=module_dir(self.project_dir,self.kind)
+        if not final.is_dir() or final.is_symlink():
+            return
+        suffixes=({".mid",".midi",".kar"} if self.kind=="midi" else
+                  {".wav",".flac",".mp3",".ogg",".opus",".m4a",".aif",".aiff"})
+        known={str(Path(p).resolve()) for p in self.items}
+        for path in sorted(final.rglob("*")):
+            if (path.is_file() and not path.is_symlink()
+                    and path.suffix.lower() in suffixes
+                    and inside(path,final)):
+                full=str(path.resolve())
+                if full not in known:
+                    self.items.append(path)
+                    known.add(full)
+                self.saved.add(full)
 
     @property
     def pending(self):
@@ -458,10 +484,10 @@ class TrackLine(QFrame):
         row.addWidget(self.name,1)
         self.format=QLabel(self.path.suffix.lstrip(".").upper())
         row.addWidget(self.format)
-        self.play=QPushButton("▶ Play")
+        self.play=QPushButton("▶ Reproducir")
         self.play.clicked.connect(lambda:play_callback(self.path))
         row.addWidget(self.play)
-        self.stop=QPushButton("■ Stop")
+        self.stop=QPushButton("■ Detener")
         self.stop.clicked.connect(stop_callback)
         row.addWidget(self.stop)
         if edit_callback is not None and self.path.suffix.lower() in (".mid",".midi"):
@@ -583,9 +609,9 @@ class TaskResults(QWidget):
             placeholder=QLabel(
                 "Sin conversiones MIDI pendientes" if self.kind=="midi" else
                 "SIN PISTAS EN ESTA TAREA\n\n"
-                "01  Importa una grabación o utiliza una pista del proyecto\n"
-                "02  Ejecuta Separar o Convertir en el módulo correspondiente\n"
-                "03  Escucha, selecciona y guarda aquí los resultados reales")
+                "01  Importa un audio\n"
+                "02  Ejecuta Separar\n"
+                "03  Revisa y guarda los stems")
             placeholder.setObjectName("moduleEmptyState")
             placeholder.setAlignment(Qt.AlignCenter)
             placeholder.setWordWrap(True)
@@ -593,10 +619,26 @@ class TaskResults(QWidget):
             if self.kind!="midi":self.rows.addStretch()
             self.rows.addWidget(placeholder)
         self.rows.addStretch()
-        self.status.setText(
-            f"{num} pista(s) temporales · selecciona cuáles conservar"
-            if num else
-            "Aún sin resultados. Importa un audio y pulsa Separar o Convertir.")
+        if self.kind=="separaciones" and num and self.storage.project_dir:
+            from project_layout import module_dir
+            stems_folder=module_dir(self.storage.project_dir,"stems")
+            saved_count=sum(inside(p,stems_folder) for p in self.storage.items)
+            temporary_count=num-saved_count
+            self.status.setText(
+                f"{saved_count} guardada(s) · {temporary_count} temporal(es). "
+                "Puedes marcar y eliminar ambas; originales protegidos.")
+        elif num and self.storage.project_dir:
+            from project_layout import module_dir
+            final=module_dir(self.storage.project_dir,self.kind)
+            saved_count=sum(inside(p,final) for p in self.storage.items)
+            self.status.setText(
+                f"{saved_count} guardada(s) · {num-saved_count} temporal(es) "
+                "en este proyecto.")
+        else:
+            self.status.setText(
+                f"{num} pista(s) temporales · selecciona cuáles conservar"
+                if num else
+                "Aún sin resultados. Importa un audio y pulsa Separar o Convertir.")
         if self.kind=="midi":
             if getattr(self,'_midi_unified',False):
                 self.viewport.setMaximumHeight(min(260,max(54,38*num+16)))
@@ -626,8 +668,10 @@ class TaskResults(QWidget):
             self.path_label.setText("MIDI completo disponible al pulsar Guardar todo. "
                                     "Guardar selección exporta las pistas marcadas por separado.")
         else:
-            self.path_label.setText("No se ha guardado ningún resultado automáticamente. "
-                                    "Guardar todo, selección o Nueva tarea para descartarlo.")
+            self.path_label.setText(
+                "Los stems guardados permanecen en este proyecto. "
+                "Eliminar marcados permite retirarlos con confirmación; "
+                "Guardar confirma y Salir sin guardar recupera.")
         self.save_all.setEnabled(self.storage.pending and bool(num or self.storage.composite))
         self.save_selected.setEnabled(bool(num))
         self.new_task.setEnabled(self.storage.folder is not None)

@@ -43,7 +43,8 @@ def probe_audio(path, timeout=12):
         raise ValueError(f"No existe el archivo: {path}")
     if path.stat().st_size == 0:
         raise ValueError(f"Archivo vacío: {path.name}")
-    command = ["ffprobe", "-v", "error", "-show_entries",
+    from compositor_session import native_audio_tool
+    command = [native_audio_tool("ffprobe"), "-v", "error", "-show_entries",
                "stream=index,codec_type,codec_name,sample_rate,channels:format=duration,format_name",
                "-of", "json", str(path)]
     try:
@@ -85,7 +86,8 @@ def normalize_command(source, destination):
     Se selecciona la primera pista de audio, incluso en vídeos.
     La opción -n protege archivos preexistentes.
     """
-    return ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-n",
+    from compositor_session import native_audio_tool
+    return [native_audio_tool("ffmpeg"), "-hide_banner", "-nostdin", "-v", "error", "-n",
             "-i", str(source), "-map", "0:a:0", "-vn", "-sn", "-dn",
             "-ar", "44100", "-ac", "2",
             "-c:a", "flac", "-sample_fmt", "s32", "-bits_per_raw_sample", "24",
